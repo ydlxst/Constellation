@@ -2,7 +2,7 @@
 
 版本：v2 草案，2026-12-25（UTC+8）
 
-> **Beta / 测试版（v0.2.0-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
+> **Beta / 测试版（v0.2.1-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
 
 > ### 🧭 【适用对象：常驻型 Agent（自带持久记忆能力）】
 >

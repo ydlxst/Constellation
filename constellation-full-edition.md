@@ -2,18 +2,18 @@
 
 版本：v2 草案，2026-12-25（UTC+8）
 
-> **Beta / 测试版（v0.2.0-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
+> **Beta / 测试版（v0.2.1-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
 
 > ### 🧭 【适用对象：普通 AI / 纯 API（无外挂记忆框架、不能自己整理记忆）】
 >
 > 本文是**版本 B｜完整版**，给没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API 使用，需要配合 [`full-edition-prototype/`](full-edition-prototype/) 的外部脚本运行。
 >
-> **中间态也用完整版**：自己搭建、带工具或插件能力，但没有自带原生托管记忆的 Agent（能外挂存储或接 MCP 的，例如各类 Agent 框架、桌面 MCP 客户端），统一归到完整版，也可以直接挂载 [`full-edition-prototype/mcp_server.py`](full-edition-prototype/mcp_server.py)。
+> **中间态也用完整版**：自己搭建、带工具或插件能力，但没有自带原生托管记忆的 Agent（能外挂存储或接 MCP 的，例如各类 Agent 框架、桌面 MCP 客户端），统一归到完整版，也可以直接挂载 [`full-edition-prototype/mcp_server.py`](full-edition-prototype/mcp_server.py)。支持 MCP 的编码 / 桌面客户端（例如 Antigravity、Grok Build 桌面端、Codex、Claude Code、Cursor、Claude Desktop）推荐使用「完整版 + `--direct` 直写模式 MCP」：零额外 API 费用，由宿主模型直接调用工具写入本地 SQLite。
 >
 > ❌ 若你用的是**自带持久记忆、但改不了底层记忆存储的封闭常驻型 Agent**，请改用 [`constellation-rules-edition.md`](constellation-rules-edition.md)，不需要本文和原型脚本。版本选择见 [README 的「先选版本，别下错」](README.md#choose-edition)。
 
 适用对象：没有接入记忆框架（如 AstrBot）、没有文件或记忆工具、不能自己整理记忆的普通 / 无状态大模型。模型本身每轮只看到我们发给它的消息，记忆的抽取、判断、存储、检索、整理全部由模型外面的管线完成。
-参考模型：**DeepSeek-V4.1-Flash**（API 模型名 `deepseek-flash`）。
+参考模型：**DeepSeek-V4.1-Flash**（API 模型名 `deepseek-flash`），**仅作为参考示例**。外部 API 模式使用通用的 OpenAI Chat Completions 兼容接口，可以换成其他兼容模型，见第 11 节。
 参考实现：`full-edition-prototype/`。
 
 ---
@@ -242,13 +242,13 @@
 - 向量检索（设计为可选）。
 - 冲突条目的用户确认流程。
 - 地址类敏感信息识别。
-- 真实 DeepSeek API 调用：客户端已写好，但本次没有可用的 `DEEPSEEK_API_KEY`，未做联网验证。离线自测使用规则模拟模型，验证的是管线流程，不代表真实模型的抽取质量。
+- 真实外部模型 API 调用：客户端已写好，但尚未联网验证。离线自测使用规则模拟模型，验证的是管线流程，不代表真实模型的抽取质量。
 
-v0.2.0-beta 已补上 Markdown 导出和导入（见第 9 节），并新增 MCP Server（见第 10 节）。
+v0.2.1-beta 已补上 Markdown 导出和导入（见第 9 节），并新增 MCP Server（见第 10 节）。
 
 ---
 
-## 9. 可读 Markdown 导入导出（v0.2.0-beta）
+## 9. 可读 Markdown 导入导出（v0.2.1-beta）
 
 记忆库是 SQLite，不方便直接阅读和修改。`export-md` 把当前有效记忆导出成按层排列的 Markdown，用户可以直接改；`import-md` 把改过的文件同步回记忆库。
 
@@ -279,7 +279,7 @@ python3 constellation.py --mock import-md --in memories.md --prune
 
 导入命令会输出一份 JSON 结果，列出更新、未变、新增、重复跳过、敏感拦截、拒绝、删除和冲突。新增条目的冲突判定会调用模型；离线使用时加 `--mock`。
 
-## 10. MCP Server（v0.2.0-beta）
+## 10. MCP Server（v0.2.1-beta）
 
 `full-edition-prototype/mcp_server.py` 是一个只用 Python 标准库实现的 stdio MCP Server，消息为每行一条的 JSON-RPC 2.0。它复用 `constellation.py` 的存储和逻辑，适合支持 MCP 的客户端，尤其是选型表里的中间态 Agent。
 
@@ -287,7 +287,7 @@ python3 constellation.py --mock import-md --in memories.md --prune
 
 | 工具 | 作用 |
 | --- | --- |
-| `constellation_remember` | 写入一条记忆，做敏感信息过滤和重复 / 取代 / 冲突判定 |
+| `constellation_remember` | 写入一条记忆。直写模式下接受 `content`（兼容 `text`）及可选的 `layer`（默认 L2）、`kind`、`tags`、`entity`、`importance`、`protected`、`supersedes_id`，只做本地敏感信息拦截和本地重复检测；其他模式做敏感信息过滤和重复 / 取代 / 冲突判定 |
 | `constellation_recall` | 按问题返回核心块和相关记忆 |
 | `constellation_export_markdown` | 导出分层 Markdown，可写入指定文件 |
 | `constellation_import_markdown` | 导入编辑后的 Markdown，可选 `prune` |
@@ -295,22 +295,61 @@ python3 constellation.py --mock import-md --in memories.md --prune
 | `constellation_stats` | 返回条目状态、受保护条目和连线数量 |
 
 ```bash
-python3 full-edition-prototype/mcp_server.py --mock --db constellation.sqlite3   # 离线模式
-python3 full-edition-prototype/mcp_server.py --db constellation.sqlite3          # 真实 API 模式，需要 DEEPSEEK_API_KEY
+python3 full-edition-prototype/mcp_server.py --direct --db constellation.sqlite3 # 直写模式：不调用外部模型 API（推荐）
+python3 full-edition-prototype/mcp_server.py --mock --db constellation.sqlite3   # 离线规则模型
+python3 full-edition-prototype/mcp_server.py --db constellation.sqlite3          # 外部 API 模式：OpenAI 兼容接口，读取 LLM_API_KEY 等
 python3 full-edition-prototype/mcp_server.py --selftest                          # 离线协议自测
 ```
 
-通用 MCP 客户端配置示例（路径相对于仓库根目录，按客户端实际情况调整）：
+**桌面端零额外 API 费用推荐配置（`--direct` 直写模式）**。典型场景是支持 MCP 的编码 / 桌面客户端，例如 Antigravity、Grok Build 桌面端、Codex、Claude Code、Cursor、Claude Desktop。宿主模型自己提炼要记住的事实，再调用 `constellation_remember` 写入本地 SQLite，不需要配置外部模型 API Key。路径相对于仓库根目录，按客户端实际情况调整：
 
 ```json
 {
   "mcpServers": {
     "constellation": {
       "command": "python3",
-      "args": ["full-edition-prototype/mcp_server.py", "--mock", "--db", "constellation.sqlite3"]
+      "args": ["full-edition-prototype/mcp_server.py", "--direct", "--db", "constellation.sqlite3"]
     }
   }
 }
 ```
 
-记忆库路径也可以用环境变量 `CONSTELLATION_DB` 指定；离线模式也可以用 `CONSTELLATION_MOCK=1` 打开。MCP Server 尚未在具体客户端里实测，离线协议自测覆盖了 `initialize` → `tools/list` → `tools/call` 全链路。
+记忆库路径也可以用环境变量 `CONSTELLATION_DB` 指定；直写模式也可以用 `CONSTELLATION_DIRECT=1` 打开；离线规则模型也可以用 `CONSTELLATION_MOCK=1` 打开。MCP Server 尚未在具体客户端里实测，离线协议自测覆盖了 `initialize` → `tools/list` → `tools/call` 全链路。
+
+---
+
+## 11. 直写模式与通用外部 API 配置（v0.2.1-beta）
+
+### 11.1 免外部 API 直写模式（`--direct`）
+
+当完整版挂到支持 MCP 的编码 / 桌面客户端（例如 Antigravity、Grok Build 桌面端、Codex、Claude Code、Cursor、Claude Desktop）时，宿主模型本身就能提炼要记住的事实。直写模式让它直接调用工具写入本地 SQLite，不需要配置任何外部模型 API Key，也没有额外 API 费用。
+
+```bash
+python3 full-edition-prototype/constellation.py --direct remember --content "用户喜欢喝乌龙茶。" --layer L3 --tags 饮品偏好 --entity 乌龙茶
+python3 full-edition-prototype/mcp_server.py --direct --db constellation.sqlite3
+```
+
+也可以设置环境变量 `CONSTELLATION_DIRECT=1`。
+
+- 写入：`content` 为正文，兼容 `text`。可选 `layer`（L0–L5，默认 L2）、`kind`、`tags`、`entity`、`importance`、`protected`、`supersedes_id`。只做本地敏感信息拦截和本地重复检测。
+- 检索、导出、导入、整理、统计全部在本地完成，不发出外部请求。
+- 直写模式不做模型抽取：对话里哪些内容值得记，由宿主模型判断后再调用写入工具。
+
+### 11.2 外部 API 模式：通用 OpenAI 兼容配置
+
+**DeepSeek-V4.1-Flash 仅作为参考示例。** 任何兼容 OpenAI Chat Completions 接口的模型，例如 Kimi / Moonshot、GLM / 智谱、通义千问 Qwen、OpenAI、OpenRouter、本地 Ollama 等，只需修改 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY` 即可使用。
+
+| 变量 | 说明 |
+| --- | --- |
+| `LLM_API_KEY` | 优先读取的 API 密钥 |
+| `LLM_BASE_URL` | 优先读取的 OpenAI 兼容 base URL，程序会在其后请求 `/chat/completions` |
+| `LLM_MODEL` | 优先读取的模型名 |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` | 旧变量，仅在对应的 `LLM_*` 未设置时使用，旧配置不用改 |
+
+| 模型或服务（示例） | 怎么接 |
+| --- | --- |
+| DeepSeek（仅作参考示例） | 填 DeepSeek 文档给出的地址和模型名，或继续使用旧的 `DEEPSEEK_*` 变量 |
+| Kimi / Moonshot、GLM / 智谱、通义千问 Qwen、OpenAI、OpenRouter | 填对应服务商文档给出的 OpenAI 兼容地址和模型名 |
+| 本地 Ollama 等 | 填本地服务的 OpenAI 兼容地址和已下载的模型名；若本地服务不校验密钥，仍需设置一个非空的 `LLM_API_KEY` 占位值 |
+
+各服务商的地址、模型名和价格以其官方文档为准，本文不列出具体值。`thinking` 是部分服务商的扩展字段，默认只在沿用旧 DeepSeek 配置时发送；其他兼容接口默认不发送，需要时设置 `LLM_SEND_THINKING=1`。

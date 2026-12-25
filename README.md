@@ -1,9 +1,9 @@
 # 星座计划（Constellation Project）
 
-> **Beta / 测试版（v0.2.0-beta）**
+> **Beta / 测试版（v0.2.1-beta）**
 >
 > 本项目当前为测试版。方案结构、分层细则和脚本接口仍在迭代，后续版本可能调整文档内容、目录结构和命令行参数。
-> 完整版 Python 原型目前仅通过离线 `--mock` 自测，**尚未实测线上 DeepSeek API**。
+> 完整版 Python 原型目前仅通过离线自测（`--mock` 和 `--direct`），**尚未实测线上模型 API**。
 
 <a id="choose-edition"></a>
 
@@ -13,12 +13,13 @@
 >
 > - 你的 AI 是**封闭的常驻助手**：平台自带持久记忆，但它**改不了底层记忆存储**，只能按规则读写平台给它的记忆 → **用版本 A 规则版**。
 > - 你的 AI 是**普通对话模型 / 纯 API**，不能自己整理记忆 → **用版本 B 完整版**。
-> - **中间态**：自己搭建、带工具或插件能力，但**没有自带原生托管记忆**的 Agent（能外挂存储或接 MCP 的，例如各类 Agent 框架、桌面 MCP 客户端）→ **统一归到版本 B 完整版**，也可以直接挂载完整版的 MCP Server。
+> - **中间态**：自己搭建、带工具或插件能力，但**没有自带原生托管记忆**的 Agent（能外挂存储或接 MCP 的，例如各类 Agent 框架、桌面 MCP 客户端）→ **统一归到版本 B 完整版**，也可以直接挂载完整版的 MCP Server。支持 MCP 的编码 / 桌面客户端（例如 Antigravity、Grok Build 桌面端、Codex、Claude Code、Cursor、Claude Desktop）是「完整版 + `--direct` 直写模式 MCP」的典型推荐场景：零额外 API 费用，由宿主模型直接调用工具，把提炼好的事实写入本地 SQLite。
 
 | | **版本 A｜规则版（Rules Edition）** | **版本 B｜完整版（Full Edition）** |
 | --- | --- | --- |
 | **适用对象** | **仅适用于封闭的常驻型 Agent**：本身自带持久记忆系统、能自己整理记忆，但改不了底层记忆存储的常驻 AI 助手 | **适用于普通 AI 和中间态**：没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API（如 DeepSeek-V4.1-Flash）；以及自己搭建、带工具 / 插件能力但没有原生托管记忆的 Agent（能外挂存储或接 MCP） |
 | **需要下载的文件** | 只需下载 / 复制 [`constellation-rules-edition.md`](constellation-rules-edition.md) | 需要看 [`constellation-full-edition.md`](constellation-full-edition.md)，并配合 [`full-edition-prototype/`](full-edition-prototype/) 的外部脚本运行；支持 MCP 的客户端可直接挂载 `full-edition-prototype/mcp_server.py` |
+| **推荐接入方式** | 把规则模板复制到该常驻 Agent 的规则文件 | 支持 MCP 的编码 / 桌面客户端（例如 Antigravity、Grok Build 桌面端、Codex、Claude Code、Cursor、Claude Desktop）：推荐「完整版 + `--direct` 直写模式 MCP」，不需要外部模型 API Key，没有额外 API 费用。普通对话程序也可以用外部 API 模式，接入任意 OpenAI 兼容模型 |
 | **不需要的文件** | **不需要**下载 `full-edition-prototype/` 的 Python 脚本 | 不需要 `constellation-rules-edition.md`（规则版依赖 AI 自己执行规则，普通 AI 无法落地） |
 | **谁来整理记忆** | 常驻型 Agent 自己按规则读写记忆 | 模型外面的管线替普通 AI 抽取、存储、检索和整理记忆 |
 
@@ -115,26 +116,60 @@ python3 constellation.py --mock import-md --in memories.md --prune  # 另外同�
 
 4. 支持 MCP 的客户端可以挂载完整版 MCP Server。通用配置示例（路径相对于仓库根目录，按客户端实际情况调整）：
 
+**桌面端零额外 API 费用推荐配置（`--direct` 直写模式）**：适用于支持 MCP 的编码 / 桌面客户端，例如 Antigravity、Grok Build 桌面端、Codex、Claude Code、Cursor、Claude Desktop。不需要配置任何外部模型 API Key。
+
 ```json
 {
   "mcpServers": {
     "constellation": {
       "command": "python3",
-      "args": ["full-edition-prototype/mcp_server.py", "--mock", "--db", "constellation.sqlite3"]
+      "args": ["full-edition-prototype/mcp_server.py", "--direct", "--db", "constellation.sqlite3"]
     }
   }
 }
 ```
 
-离线协议自测：`python3 full-edition-prototype/mcp_server.py --selftest`。去掉 `--mock` 即使用真实 API 模式，需要环境变量 `DEEPSEEK_API_KEY`。
+直写模式下，宿主模型自己提炼要记住的事实，再调用 `constellation_remember` 写入本地 SQLite。写入只做本地敏感信息拦截和本地重复检测；检索、导出、导入、整理和统计也都在本地完成。
 
-5. 有 DeepSeek API 密钥后，通过环境变量设置 `DEEPSEEK_API_KEY`（不要写进文件），运行 `python3 constellation.py chat` 做真实模型验证。真实调用尚未验证，使用前请自行测试。
+也可以用离线规则模型启动：把 `--direct` 换成 `--mock`。离线协议自测：`python3 full-edition-prototype/mcp_server.py --selftest`。
+
+5. 外部 API 模式：接入任意 OpenAI Chat Completions 兼容模型。**DeepSeek-V4.1-Flash 仅作为参考示例**，Kimi / Moonshot、GLM / 智谱、通义千问 Qwen、OpenAI、OpenRouter、本地 Ollama 等都可以使用，只需设置环境变量：
+
+```bash
+export LLM_API_KEY=...             # 不要把密钥写进文件
+export LLM_BASE_URL=<服务商提供的 OpenAI 兼容地址>
+export LLM_MODEL=<服务商提供的模型名>
+python3 constellation.py chat
+```
+
+| 变量 | 作用 | 说明 |
+| --- | --- | --- |
+| `LLM_API_KEY` | 外部模型 API 密钥 | 优先读取。只放环境变量，不要写进文件 |
+| `LLM_BASE_URL` | OpenAI 兼容接口的 base URL | 优先读取。填服务商文档给出的地址，程序会在其后请求 `/chat/completions` |
+| `LLM_MODEL` | 模型名 | 优先读取。填服务商文档给出的模型名 |
+| `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` | 旧变量 | 仅在对应的 `LLM_*` 未设置时使用，旧配置不用改 |
+| `LLM_SEND_THINKING` | 是否发送 `thinking` 扩展字段 | 默认只在沿用旧 DeepSeek 配置时发送；其他兼容接口默认不发送，避免因未知字段被拒绝。需要时可设为 `1` |
+
+| 模型或服务（示例） | 怎么接 |
+| --- | --- |
+| DeepSeek（仅作参考示例） | 设置 `LLM_BASE_URL`、`LLM_MODEL` 为 DeepSeek 文档给出的值，或继续使用旧的 `DEEPSEEK_*` 变量 |
+| Kimi / Moonshot | 同上，改成 Moonshot 文档给出的 OpenAI 兼容地址和模型名 |
+| GLM / 智谱 | 同上，改成智谱文档给出的 OpenAI 兼容地址和模型名 |
+| 通义千问 Qwen | 同上，改成阿里云文档给出的 OpenAI 兼容地址和模型名 |
+| OpenAI | 同上，改成 OpenAI 文档给出的地址和模型名 |
+| OpenRouter | 同上，改成 OpenRouter 文档给出的地址和模型名 |
+| 本地 Ollama 等 | 同上，改成本地服务的 OpenAI 兼容地址和已下载的模型名；若本地服务不校验密钥，仍需设置一个非空的 `LLM_API_KEY` 占位值 |
+
+各服务商的地址、模型名和价格以其官方文档为准，本文不列出具体值。
+
+真实 API 调用尚未验证，使用前请自行测试。
 
 ## 状态
 
-- 版本：v0.2.0-beta（测试版），文档为草案。
+- 版本：v0.2.1-beta（测试版），文档为草案。
 - v0.2.0-beta 新增：选型表的中间态说明、规则版防漂移口令、完整版 Markdown 导入导出、完整版零依赖 MCP Server。
-- 原型与 MCP Server 的离线自测已通过；真实 DeepSeek 调用尚未验证。
+- v0.2.1-beta 新增：免外部 API 的 `--direct` 直写模式；外部 API 模式改为通用 OpenAI 兼容配置（`LLM_*`，兼容旧的 `DEEPSEEK_*`）。
+- 原型与 MCP Server 的离线自测已通过；真实模型 API 调用尚未验证。
 
 ## 署名与反馈
 

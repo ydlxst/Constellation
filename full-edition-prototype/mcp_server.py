@@ -6,8 +6,9 @@
 通过工具读写本地记忆库。只用 Python 标准库，复用同目录 constellation.py 的存储与逻辑。
 
 用法：
-  python3 mcp_server.py --mock                 # 离线模式，不联网、不需要密钥
-  python3 mcp_server.py                        # 真实模式，冲突判定使用 DeepSeek（需要 DEEPSEEK_API_KEY）
+  python3 mcp_server.py --direct               # 直写模式：不调用外部模型 API，由宿主模型直接写入；也可用 CONSTELLATION_DIRECT=1
+  python3 mcp_server.py --mock                 # 离线规则模型，不联网、不需要密钥
+  python3 mcp_server.py                        # 外部 API 模式：OpenAI 兼容接口，读取 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL
   python3 mcp_server.py --db memory.sqlite3    # 指定记忆库；也可用环境变量 CONSTELLATION_DB
   python3 mcp_server.py --selftest             # 离线协议自测
 
@@ -31,18 +32,23 @@ DEFAULT_PROTOCOL = "2025-06-18"
 TOOLS = [
     {
         "name": "constellation_remember",
-        "description": "写入一条长期记忆。会做敏感信息过滤，并与已有记忆做重复 / 取代 / 冲突判定。",
+        "description": "写入一条长期记忆。直写模式下由宿主模型提炼事实后直接写入，只做本地敏感信息拦截和本地重复检测，不调用外部模型；其他模式下会做敏感信息过滤和重复 / 取代 / 冲突判定。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "一句自包含的记忆正文"},
+                "content": {"type": "string", "description": "要记住的事实正文（直写模式推荐）。与 text 二选一"},
+                "text": {"type": "string", "description": "记忆正文，兼容旧写法；与 content 二选一"},
+                "tags": {"description": "标签，字符串或字符串数组。第一个作为属性名，其余作为实体"},
+                "entity": {"description": "相关实体，字符串或字符串数组"},
+                "protected": {"type": "boolean", "description": "是否受保护，不被自动归档"},
+                "supersedes_id": {"type": "string", "description": "被这条取代的旧条目编号，如 M3"},
                 "kind": {"type": "string", "enum": list(C.KINDS), "description": "记忆类型，默认 event"},
                 "slot": {"type": "string", "description": "稳定的属性名，如 饮品偏好、所在城市"},
                 "entities": {"type": "array", "items": {"type": "string"}, "description": "相关实体"},
                 "importance": {"type": "integer", "minimum": 1, "maximum": 3, "description": "重要度 1–3，默认 2"},
-                "layer": {"type": "string", "enum": list(C.LAYERS), "description": "可选，手动指定 L0–L5 层级"},
+                "layer": {"type": "string", "enum": list(C.LAYERS), "description": "层级 L0–L5。直写模式下省略时默认 L2"},
             },
-            "required": ["text"],
+            "anyOf": [{"required": ["content"]}, {"required": ["text"]}],
         },
     },
     {
@@ -96,10 +102,11 @@ class ToolError(Exception):
 
 
 class ConstellationMCP:
-    def __init__(self, db_path: str, mock: bool):
+    def __init__(self, db_path: str, mock: bool, direct: bool = False):
         self.db_path = db_path
         self.mock = mock
-        llm = C.MockLLM() if mock else C.DeepSeekClient()
+        self.direct = direct
+        llm = C.DirectLLM() if direct else (C.MockLLM() if mock else C.OpenAICompatibleClient())
         self.cs = C.Constellation(db_path, llm, async_write=False)
         self.initialized = False
 
@@ -177,7 +184,19 @@ class ConstellationMCP:
         except Exception as e:
             return self._text("执行失败：%s" % e, True)
 
+    def _direct_remember(self, a):
+        ents = a.get("entities")
+        return C.direct_remember(
+            self.cs.store,
+            content=a.get("content"), text=a.get("text"), layer=a.get("layer"), kind=a.get("kind"),
+            tags=a.get("tags"), slot=a.get("slot"), entity=a.get("entity"), entities=ents,
+            importance=a.get("importance"), protected=a.get("protected"), supersedes_id=a.get("supersedes_id"),
+        )
+
     def _tool_constellation_remember(self, a):
+        if self.direct or a.get("content") not in (None, "") or a.get("supersedes_id") not in (None, "") \
+                or a.get("tags") not in (None, "") or a.get("entity") not in (None, ""):
+            return self._direct_remember(a)
         text = str(a.get("text") or "").strip()
         if not text:
             raise ToolError("缺少 text")
@@ -277,6 +296,8 @@ class ConstellationMCP:
         return report
 
     def _tool_constellation_maintain(self, a):
+        if self.direct:
+            return C.direct_consolidate(self.cs.store)
         return self.cs.consolidate()
 
     def _tool_constellation_stats(self, a):
@@ -286,11 +307,11 @@ class ConstellationMCP:
             by[r["status"]] = by.get(r["status"], 0) + 1
         return {"memories": len(rows), "by_status": by,
                 "protected": sum(1 for r in rows if r["protected"] and r["status"] == "active"),
-                "edges": self.cs.store.count_edges(), "mode": "mock" if self.mock else "api"}
+                "edges": self.cs.store.count_edges(), "mode": "direct" if self.direct else ("mock" if self.mock else "api")}
 
 
-def serve(db_path: str, mock: bool) -> int:
-    server = ConstellationMCP(db_path, mock)
+def serve(db_path: str, mock: bool, direct: bool = False) -> int:
+    server = ConstellationMCP(db_path, mock, direct)
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
     try:
@@ -478,8 +499,163 @@ def run_selftest() -> int:
     passed = sum(1 for _, ok, _ in checks if ok)
     for name, ok, detail in checks:
         print(("[PASS] " if ok else "[FAIL] ") + name + ("" if ok else "  -> " + str(detail).replace("\n", " / ")))
+    run_direct_selftest(check)
+    passed = sum(1 for _, ok, _ in checks if ok)
+    for name, ok, detail in checks:
+        if name.startswith("直写 MCP"):
+            print(("[PASS] " if ok else "[FAIL] ") + name + ("" if ok else "  -> " + str(detail).replace("\n", " / ")))
     print("MCP 自测结果：%d/%d 通过" % (passed, len(checks)))
     return 0 if passed == len(checks) else 1
+
+
+def run_direct_selftest(check) -> None:
+    """--direct 模式的离线协议自测：不设置任何 API Key，并拦截所有外部 HTTP 请求。"""
+    import subprocess
+
+    tmp = tempfile.mkdtemp(prefix="constellation-mcp-direct-")
+    db = os.path.join(tmp, "direct.sqlite3")
+    guard = os.path.join(tmp, "guard")
+    os.mkdir(guard)
+    Path = __import__("pathlib").Path
+    Path(guard, "sitecustomize.py").write_text(
+        "import urllib.request\n"
+        "def _blocked(*a, **k):\n"
+        "    raise RuntimeError('network disabled in direct selftest')\n"
+        "urllib.request.urlopen = _blocked\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    for k in ("LLM_API_KEY", "DEEPSEEK_API_KEY", "CONSTELLATION_DIRECT", "CONSTELLATION_MOCK"):
+        env.pop(k, None)
+    env["PYTHONPATH"] = guard + os.pathsep + env.get("PYTHONPATH", "")
+
+    def start(args, extra_env=None):
+        e = dict(env)
+        if extra_env:
+            e.update(extra_env)
+        return subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__)] + args + ["--db", db],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e,
+        )
+
+    proc = start(["--direct"])
+    counter = {"id": 0}
+
+    def request(method, params=None):
+        counter["id"] += 1
+        msg = {"jsonrpc": "2.0", "id": counter["id"], "method": method}
+        if params is not None:
+            msg["params"] = params
+        proc.stdin.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        return json.loads(line.decode("utf-8")) if line else None
+
+    def call(name, args=None):
+        resp = request("tools/call", {"name": name, "arguments": args or {}})
+        result = (resp or {}).get("result") or {}
+        text = (result.get("content") or [{}])[0].get("text", "")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            data = text
+        return result, data
+
+    try:
+        r = request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                   "clientInfo": {"name": "direct-selftest", "version": "0"}})
+        check("直写 MCP：initialize 正常", isinstance(r, dict) and "result" in r, json.dumps(r, ensure_ascii=False))
+        proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        proc.stdin.flush()
+        r = request("tools/list")
+        tools = ((r or {}).get("result") or {}).get("tools") or []
+        remember = [t for t in tools if t.get("name") == "constellation_remember"]
+        props = (remember[0].get("inputSchema") or {}).get("properties", {}) if remember else {}
+        check("直写 MCP：tools/list 的 remember 支持 content、layer、tags、entity、supersedes_id",
+              all(k in props for k in ("content", "text", "layer", "tags", "entity", "supersedes_id", "protected")),
+              json.dumps(sorted(props), ensure_ascii=False))
+
+        _, data = call("constellation_remember", {"content": "用户于 2026-12-25（UTC+8）说自己喜欢喝乌龙茶。",
+                                                  "kind": "preference", "tags": "饮品偏好", "entity": "乌龙茶",
+                                                  "layer": "L3"})
+        tea_id = data.get("id") if isinstance(data, dict) else None
+        check("直写 MCP：零 API Key 用 content 写入", isinstance(data, dict) and data.get("stored") is True
+              and data.get("mode") == "direct" and data.get("layer") == "L3", json.dumps(data, ensure_ascii=False))
+
+        _, data = call("constellation_remember", {"text": "用户答应周末一起去看展。"})
+        check("直写 MCP：兼容只传 text，默认层级 L2 且受保护",
+              isinstance(data, dict) and data.get("stored") is True and data.get("layer") == "L2"
+              and data.get("protected") is True, json.dumps(data, ensure_ascii=False))
+
+        _, data = call("constellation_remember", {"content": "用户的邮箱是 xing@example.com。"})
+        check("直写 MCP：敏感信息被本地拦截", isinstance(data, dict) and data.get("stored") is False,
+              json.dumps(data, ensure_ascii=False))
+
+        _, data = call("constellation_remember", {"content": "用户于 2026-12-25（UTC+8）说自己喜欢喝乌龙茶"})
+        check("直写 MCP：本地去重，重复内容不写入",
+              isinstance(data, dict) and data.get("stored") is False and data.get("duplicate_of") == tea_id,
+              json.dumps(data, ensure_ascii=False))
+
+        _, data = call("constellation_remember", {"content": "用户于 2026-12-25（UTC+8）说现在改喝茉莉花茶。",
+                                                  "kind": "preference", "tags": ["饮品偏好"], "entity": ["茉莉花茶"],
+                                                  "layer": "L3", "supersedes_id": tea_id})
+        check("直写 MCP：supersedes_id 取代旧条目",
+              isinstance(data, dict) and data.get("stored") is True and data.get("superseded") == tea_id,
+              json.dumps(data, ensure_ascii=False))
+
+        result, data = call("constellation_recall", {"query": "茉莉花茶和乌龙茶，我现在喝哪个？"})
+        block = data.get("memory_block", "") if isinstance(data, dict) else ""
+        check("直写 MCP：recall 纯本地查回，已取代的旧内容不再作为现状",
+              result.get("isError") is False and "茉莉花茶" in block and "乌龙茶" not in block, block)
+
+        result, md = call("constellation_export_markdown", {})
+        md_text = md if isinstance(md, str) else ""
+        check("直写 MCP：export_markdown 纯本地导出", "茉莉花茶" in md_text and "看展" in md_text
+              and "example.com" not in md_text, md_text[:200])
+        edited = md_text + "\n### 新增\n- 层级：L3\n- 类型：status\n- 标签：所在城市\n- 实体：杭州\n\n截至 2026-12-25（UTC+8），用户住在杭州。\n"
+        result, data = call("constellation_import_markdown", {"markdown": edited})
+        check("直写 MCP：import_markdown 纯本地新增",
+              isinstance(data, dict) and data.get("applied") and len(data.get("added", [])) == 1,
+              json.dumps(data, ensure_ascii=False))
+        _, data = call("constellation_recall", {"query": "杭州"})
+        block = data.get("memory_block", "") if isinstance(data, dict) else ""
+        check("直写 MCP：导入的新条目可以查回", "杭州" in block, block)
+
+        result, data = call("constellation_maintain", {})
+        check("直写 MCP：maintain 纯本地整理", result.get("isError") is False and isinstance(data, dict)
+              and data.get("mode") == "direct", json.dumps(data, ensure_ascii=False))
+        result, data = call("constellation_stats", {})
+        check("直写 MCP：stats 显示 direct 模式", isinstance(data, dict) and data.get("mode") == "direct",
+              json.dumps(data, ensure_ascii=False))
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+    err = proc.stderr.read().decode("utf-8", errors="replace")
+    check("直写 MCP：全程未发出外部 HTTP 请求，服务器正常退出",
+          proc.returncode == 0 and "Traceback" not in err and "network disabled" not in err,
+          "rc=%s %s" % (proc.returncode, err[-400:]))
+
+    # 环境变量 CONSTELLATION_DIRECT=1 等同 --direct
+    proc2 = start([], {"CONSTELLATION_DIRECT": "1"})
+    try:
+        proc2.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"constellation_stats","arguments":{}}}\n')
+        proc2.stdin.flush()
+        line = proc2.stdout.readline()
+        r = json.loads(line.decode("utf-8")) if line else {}
+        text = (((r.get("result") or {}).get("content") or [{}])[0]).get("text", "")
+        check("直写 MCP：环境变量 CONSTELLATION_DIRECT=1 等同 --direct", '"mode": "direct"' in text, text)
+    finally:
+        proc2.stdin.close()
+        try:
+            proc2.wait(timeout=10)
+        except Exception:
+            proc2.kill()
 
 
 def main(argv=None) -> int:
@@ -488,11 +664,13 @@ def main(argv=None) -> int:
     ap.add_argument("--mock", action="store_true",
                     default=os.environ.get("CONSTELLATION_MOCK", "") in ("1", "true", "yes"),
                     help="离线模式，不联网；也可用环境变量 CONSTELLATION_MOCK=1")
+    ap.add_argument("--direct", action="store_true", default=C.env_flag("CONSTELLATION_DIRECT"),
+                    help="直写模式：不调用外部模型 API；也可用环境变量 CONSTELLATION_DIRECT=1")
     ap.add_argument("--selftest", action="store_true", help="运行离线协议自测")
     a = ap.parse_args(argv)
     if a.selftest:
         return run_selftest()
-    return serve(a.db, a.mock)
+    return serve(a.db, a.mock, a.direct)
 
 
 if __name__ == "__main__":

@@ -8,13 +8,15 @@
   对话原文(episodes) -> 后台抽取(write-behind) -> 冲突/取代判定 -> SQLite + FTS5
   -> 星座连线(实体-关系边) -> 按预算检索并注入提示词 -> 定期离线整理(归档)
 
-只用 Python 标准库（sqlite3 + FTS5 + urllib）。模型接口按 OpenAI 兼容格式，
-默认指向 DeepSeek API（模型名 deepseek-flash，即 DeepSeek-V4.1-Flash）。
+只用 Python 标准库（sqlite3 + FTS5 + urllib）。模型接口按 OpenAI Chat Completions 兼容格式。DeepSeek 只是参考示例，
+任何兼容该接口的模型都可以通过 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY 接入。
+挂在支持 MCP 的桌面端时，可用 --direct 直写模式，完全不调用外部模型 API。
 
 用法：
   python3 constellation.py --mock selftest          # 离线自测，不联网、不需要密钥
   python3 constellation.py --mock demo             # 离线演示一轮完整流程
-  DEEPSEEK_API_KEY=... python3 constellation.py chat  # 真实调用 DeepSeek 的交互式聊天
+  LLM_API_KEY=... LLM_BASE_URL=... LLM_MODEL=... python3 constellation.py chat  # 调用 OpenAI 兼容模型
+  python3 constellation.py --direct remember --content ... [--layer L2]  # 直写模式，不调用外部 API
   python3 constellation.py stats | consolidate | list
   python3 constellation.py export-md --out memories.md   # 导出有效记忆为可编辑 Markdown
   python3 constellation.py import-md --in memories.md [--prune]  # 把编辑后的 Markdown 同步回记忆库
@@ -337,26 +339,59 @@ class Store:
             return int(self.db.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
 
 
-class DeepSeekClient:
-    """OpenAI 兼容的最小客户端，只用标准库 urllib。"""
+def _env_first(*names) -> str:
+    for n in names:
+        v = os.environ.get(n, "")
+        if v and v.strip():
+            return v.strip()
+    return ""
+
+
+def resolve_llm_config(api_key=None, base_url=None, model=None) -> dict:
+    """通用 LLM_* 环境变量优先，其次兼容旧的 DEEPSEEK_* 变量，最后用参考默认值。"""
+    return {
+        "api_key": api_key or _env_first("LLM_API_KEY", "DEEPSEEK_API_KEY"),
+        "base_url": (base_url or _env_first("LLM_BASE_URL", "DEEPSEEK_BASE_URL") or DEFAULT_BASE_URL).rstrip("/"),
+        "model": model or _env_first("LLM_MODEL", "DEEPSEEK_MODEL") or DEFAULT_MODEL,
+    }
+
+
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class OpenAICompatibleClient:
+    """OpenAI Chat Completions 兼容的最小客户端，只用标准库 urllib。"""
 
     def __init__(self, api_key=None, base_url=None, model=None, timeout: float = 60.0):
-        self.api_key = api_key or os.environ.get("DEEPSEEK_API_KEY", "")
-        self.base_url = (base_url or os.environ.get("DEEPSEEK_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
-        self.model = model or os.environ.get("DEEPSEEK_MODEL") or DEFAULT_MODEL
+        cfg = resolve_llm_config(api_key, base_url, model)
+        self.api_key = cfg["api_key"]
+        self.base_url = cfg["base_url"]
+        self.model = cfg["model"]
         self.timeout = timeout
         self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
 
+    def _send_thinking(self) -> bool:
+        flag = os.environ.get("LLM_SEND_THINKING", "").strip().lower()
+        if flag in ("1", "true", "yes", "on"):
+            return True
+        if flag in ("0", "false", "no", "off"):
+            return False
+        return "deepseek" in self.base_url and not _env_first("LLM_BASE_URL")
+
     def chat(self, messages, json_mode: bool = False, thinking: bool = False, max_tokens: int = 1024) -> str:
         if not self.api_key:
-            raise RuntimeError("未设置 DEEPSEEK_API_KEY；离线体验请加 --mock")
+            raise RuntimeError("未设置 LLM_API_KEY（或旧变量 DEEPSEEK_API_KEY）；离线体验请加 --mock，桌面端直写请加 --direct")
         body = {
             "model": self.model,
             "messages": messages,
             "max_tokens": max_tokens,
-            # 抽取、判定、改写这类后台任务默认关闭思考，省输出 token 和延迟
-            "thinking": {"type": "enabled" if thinking else "disabled"},
         }
+        # thinking 是部分服务商的扩展字段，其他 OpenAI 兼容接口可能拒绝未知字段。
+        # 只在明确要求时发送：LLM_SEND_THINKING=1，或沿用旧的 DeepSeek 配置（未设置 LLM_BASE_URL 且地址是 DeepSeek）。
+        if self._send_thinking():
+            # 抽取、判定、改写这类后台任务默认关闭思考，省输出 token 和延迟
+            body["thinking"] = {"type": "enabled" if thinking else "disabled"}
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -385,7 +420,7 @@ class DeepSeekClient:
             except (urllib.error.URLError, TimeoutError, KeyError, json.JSONDecodeError) as e:
                 last_err = e
                 time.sleep(1.5 * (attempt + 1))
-        raise RuntimeError("DeepSeek 调用失败：%s" % last_err)
+        raise RuntimeError("模型调用失败：%s" % last_err)
 
 
 def parse_json(text: str) -> dict:
@@ -535,6 +570,7 @@ class Constellation:
         self.store = Store(db_path)
         self.llm = llm
         self.persona = persona
+        self.direct = isinstance(llm, DirectLLM)
         self.async_write = async_write
         self._q: queue.Queue = queue.Queue()
         self._worker = None
@@ -809,10 +845,179 @@ class Constellation:
 
 
 # ---------------------------------------------------------------------------
+# v0.2.1-beta：免外部 API 直写模式（--direct）
+# ---------------------------------------------------------------------------
+
+DIRECT_DEFAULT_LAYER = "L2"
+
+
+class DirectLLM:
+    """直写模式的占位模型：任何模型调用都直接失败，保证不发出外部请求。"""
+
+    def __init__(self):
+        self.usage = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0}
+
+    def chat(self, messages, json_mode: bool = False, thinking: bool = False, max_tokens: int = 1024) -> str:
+        raise RuntimeError("直写模式不调用外部模型")
+
+
+def _norm_text(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "")).strip("。.!！?？,，;；")
+
+
+def _as_list(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [v.strip() for v in re.split(r"[、,，]", str(value)) if v.strip()]
+
+
+def _parse_mid(value):
+    if value is None or value == "":
+        return None
+    m = re.fullmatch(r"[Mm]?(\d+)", str(value).strip())
+    return int(m.group(1)) if m else None
+
+
+def direct_remember(store: "Store", content=None, text=None, layer=None, kind=None, tags=None, slot=None,
+                    entity=None, entities=None, importance=None, protected=None, supersedes_id=None) -> dict:
+    """直写一条记忆：只做本地敏感信息拦截、本地重复检测和 SQLite 写入，不调用任何外部模型。
+
+    - content 为正文，兼容 text。
+    - layer 默认 L2；kind 省略时按层级推断。
+    - supersedes_id 指定被这条取代的旧条目（M 编号或数字）。
+    """
+    body = str(content if content not in (None, "") else (text or "")).strip()
+    if not body:
+        return {"stored": False, "reason": "缺少 content（或 text）"}
+    if layer is None or str(layer).strip() == "":
+        layer = DIRECT_DEFAULT_LAYER
+    layer = str(layer).strip().upper()
+    if layer not in LAYERS:
+        return {"stored": False, "reason": "layer 无效，应为 L0–L5"}
+    if kind is None or str(kind).strip() == "":
+        kind = "anchor" if layer == "L2" else LAYER_DEFAULT_KIND.get(layer, "event")
+    kind = str(kind).strip()
+    if kind not in KINDS:
+        return {"stored": False, "reason": "kind 无效，应为：%s" % "、".join(KINDS)}
+    tag_value = tags if tags not in (None, "") else slot
+    tag_list = _as_list(tag_value)
+    slot_value = tag_list[0] if tag_list else ""
+    ents = _as_list(entities) + [e for e in _as_list(entity) if e not in _as_list(entities)]
+    for t in tag_list[1:]:
+        if t not in ents:
+            ents.append(t)
+    try:
+        imp = 2 if importance in (None, "") else min(3, max(1, int(importance)))
+    except (TypeError, ValueError):
+        return {"stored": False, "reason": "importance 无效，应为 1–3"}
+    if isinstance(protected, str):
+        prot = protected.strip().lower() in ("1", "true", "yes", "是")
+    else:
+        prot = bool(protected)
+    if kind == "anchor" or layer == "L2":
+        prot = True
+
+    if contains_sensitive(body) or contains_sensitive(slot_value) or contains_sensitive(" ".join(ents)):
+        store.audit("reject_sensitive", None, "含敏感信息，未写入")
+        store.db.commit()
+        return {"stored": False, "reason": "含敏感信息（邮箱、电话、卡号、密码、验证码等），未写入"}
+
+    old = None
+    if supersedes_id not in (None, ""):
+        oid = _parse_mid(supersedes_id)
+        if oid is None:
+            return {"stored": False, "reason": "supersedes_id 无效，应为条目编号，如 M3 或 3"}
+        old = store.db.execute("SELECT * FROM memories WHERE id=?", (oid,)).fetchone()
+        if old is None or old["status"] != "active":
+            return {"stored": False, "reason": "supersedes_id 指向的条目不是当前有效条目"}
+
+    norm = _norm_text(body)
+    for r in store.active():
+        if old is not None and r["id"] == old["id"]:
+            continue
+        if _norm_text(r["text"]) == norm:
+            return {"stored": False, "duplicate_of": "M%d" % r["id"], "reason": "与已有记忆重复，未写入"}
+
+    m = {"kind": kind, "subject": "用户", "slot": slot_value, "text": body, "entities": ents,
+         "importance": imp, "protected": prot, "source_note": "直写模式写入"}
+    new_id = store.insert_memory(m, None)
+    with store.lock:
+        store.db.execute("UPDATE memories SET source_note='直写模式写入' WHERE id=?", (new_id,))
+        if layer != KIND_LAYER.get(kind, "L3"):
+            store.db.execute("UPDATE memories SET layer=? WHERE id=?", (layer, new_id))
+        store.db.commit()
+    result = {"stored": True, "id": "M%d" % new_id, "kind": kind, "layer": layer,
+              "protected": prot, "mode": "direct"}
+    if old is not None:
+        store.supersede(old["id"], new_id, "直写模式：由 M%d 取代" % new_id)
+        result["superseded"] = "M%d" % old["id"]
+    return result
+
+
+
+def lexical_supplement(store: "Store", query: str, exclude: set) -> list:
+    """没有最近对话可参考时，用查询里的二字片段做本地匹配，补充检索结果。"""
+    grams = []
+    han = "".join(re.findall(r"[\u4e00-\u9fa5A-Za-z0-9]+", query))
+    for i in range(0, max(0, len(han) - 1)):
+        g = han[i:i + 2]
+        if g not in grams:
+            grams.append(g)
+    if not grams:
+        return []
+    return [r for r in store.like_search(grams, 20) if r["id"] not in exclude]
+
+
+def recall_with_supplement(cs: "Constellation", session_id: str, query: str) -> str:
+    block, ids = cs.build_memory_block(session_id, query)
+    extra = lexical_supplement(cs.store, query, set(ids))
+    lines, used = [], 0
+    for r in extra:
+        line = cs._fmt(r)
+        if used + len(line) > RECALL_BUDGET_CHARS:
+            continue
+        lines.append(line)
+        used += len(line)
+    if lines:
+        head = "" if "与当前话题相关" in block else "与当前话题相关\n"
+        block = block.replace("\n【长期记忆结束】", "\n" + head + "\n".join(lines) + "\n【长期记忆结束】")
+    return block
+
+
+def direct_consolidate(store: "Store") -> dict:
+    """直写模式的本地整理：不调用模型。
+
+    - 同一主体、同一标签下正文相同的有效条目，只保留最早一条，其余归档（受保护条目不动）。
+    - 每个有两条以上有效条目的分组写一段本地概述。
+    """
+    groups: dict = {}
+    for r in store.active():
+        groups.setdefault(r["slot"] or r["kind"], []).append(r)
+    archived, summaries = [], 0
+    for key, items in groups.items():
+        seen: dict = {}
+        for r in items:
+            n = _norm_text(r["text"])
+            if n in seen:
+                if not r["protected"]:
+                    store.archive(r["id"], "直写模式整理：与 M%d 重复" % seen[n])
+                    archived.append(r["id"])
+            else:
+                seen[n] = r["id"]
+        if len(items) >= 2:
+            store.add_summary(key, "；".join(i["text"] for i in items if i["id"] not in archived)[:120])
+            summaries += 1
+    return {"mode": "direct", "groups": len(groups), "summaries": summaries, "archived": archived,
+            "edges": store.count_edges()}
+
+
+# ---------------------------------------------------------------------------
 # v0.2.0-beta：可读 Markdown 导入 / 导出
 # ---------------------------------------------------------------------------
 
-VERSION = "0.2.0-beta"
+VERSION = "0.2.1-beta"
 
 # 完整版的记忆类型与 Rules 版分层的对应。L0 是人设底本文件，不存在记忆库里。
 LAYER_TITLES = [
@@ -986,6 +1191,22 @@ def parse_markdown(text: str) -> tuple:
     return entries, errors
 
 
+def _direct_admit_import(cs: "Constellation", m: dict) -> list:
+    """直写模式导入新条目：本地重复检测，同一标签下已有不同内容时记为冲突待确认。"""
+    store = cs.store
+    norm = _norm_text(m["text"])
+    for r in store.active():
+        if _norm_text(r["text"]) == norm:
+            return []
+    same = store.same_slot(m.get("subject") or "用户", m.get("slot") or "")
+    new_id = store.insert_memory(m, None)
+    for other in same:
+        with store.lock:
+            store.audit("conflict", other["id"], "与 M%d 冲突，待用户确认（直写模式导入）" % new_id)
+            store.db.commit()
+    return [new_id]
+
+
 def import_markdown(cs: "Constellation", text: str, prune: bool = False) -> dict:
     """把编辑后的 Markdown 同步回 SQLite。
 
@@ -1088,7 +1309,10 @@ def import_markdown(cs: "Constellation", text: str, prune: bool = False) -> dict
                  "protected": bool(e["protected"]) or kind == "anchor",
                  "source_note": "Markdown 导入"}
             before_conflicts = _conflict_count(store)
-            ids = cs._admit(m, None)
+            if getattr(cs, "direct", False):
+                ids = _direct_admit_import(cs, m)
+            else:
+                ids = cs._admit(m, None)
             if not ids:
                 report["duplicate_skipped"].append(e["text"][:40])
                 continue
@@ -1220,6 +1444,7 @@ def run_selftest() -> int:
 
     cs.close()
     run_markdown_selftest(check, tmp)
+    run_direct_selftest(check, tmp)
     st = Store(db)
     persisted = [r for r in st.all_rows() if r["status"] == "active"]
     check("持久化：重开数据库后记忆仍在", any("阿星" in r["text"] for r in persisted), texts(persisted))
@@ -1358,8 +1583,158 @@ def run_markdown_selftest(check, tmp: str) -> None:
     cs.close()
 
 
+class _NoNetwork:
+    """自测用：任何 HTTP 请求都视为失败并计数。"""
+
+    def __init__(self):
+        self.calls = 0
+        self.orig = urllib.request.urlopen
+
+    def __enter__(self):
+        def boom(*a, **k):
+            self.calls += 1
+            raise AssertionError("不应发出外部 HTTP 请求")
+        urllib.request.urlopen = boom
+        return self
+
+    def __exit__(self, *exc):
+        urllib.request.urlopen = self.orig
+        return False
+
+
+def run_direct_selftest(check, tmp: str) -> None:
+    db = os.path.join(tmp, "direct.sqlite3")
+    md_path = os.path.join(tmp, "direct.md")
+    saved = {k: os.environ.pop(k, None) for k in ("LLM_API_KEY", "DEEPSEEK_API_KEY", "LLM_BASE_URL",
+                                                   "DEEPSEEK_BASE_URL", "LLM_MODEL", "DEEPSEEK_MODEL",
+                                                   "LLM_SEND_THINKING", "CONSTELLATION_DIRECT")}
+    try:
+        with _NoNetwork() as net:
+            import io
+            import contextlib
+
+            def cli(args):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                    rc = main(args)
+                out = buf.getvalue()
+                try:
+                    return rc, json.loads(out)
+                except json.JSONDecodeError:
+                    return rc, out
+
+            rc, res = cli(["--direct", "--db", db, "remember", "--content", "用户于 2026-12-25（UTC+8）说自己喜欢喝乌龙茶。",
+                           "--kind", "preference", "--tags", "饮品偏好", "--entity", "乌龙茶", "--layer", "L3"])
+            check("直写 CLI：--direct remember 无密钥写入", rc == 0 and isinstance(res, dict) and res.get("stored") is True
+                  and res.get("layer") == "L3", json.dumps(res, ensure_ascii=False))
+            tea_id = res.get("id") if isinstance(res, dict) else None
+
+            rc, res = cli(["--direct", "--db", db, "remember", "--text", "用户答应周末一起去看展。"])
+            check("直写 CLI：兼容 --text，未指定层级时默认 L2 且受保护",
+                  rc == 0 and isinstance(res, dict) and res.get("layer") == "L2" and res.get("protected") is True
+                  and res.get("kind") == "anchor", json.dumps(res, ensure_ascii=False))
+
+            rc, res = cli(["--direct", "--db", db, "remember", "--content", "用户于 2026-12-25（UTC+8）说自己喜欢喝乌龙茶"])
+            check("直写 CLI：本地重复检测，重复内容不写入",
+                  rc == 1 and isinstance(res, dict) and res.get("stored") is False and res.get("duplicate_of") == tea_id,
+                  json.dumps(res, ensure_ascii=False))
+
+            rc, res = cli(["--direct", "--db", db, "remember", "--content", "用户的邮箱是 xing@example.com。"])
+            st = Store(db)
+            leaked = any("example.com" in r["text"] for r in st.all_rows())
+            st.close()
+            check("直写 CLI：敏感信息被本地拦截", rc == 1 and isinstance(res, dict) and res.get("stored") is False
+                  and not leaked, json.dumps(res, ensure_ascii=False))
+
+            rc, res = cli(["--direct", "--db", db, "remember", "--content", "用户于 2026-12-25（UTC+8）说现在改喝茉莉花茶。",
+                           "--kind", "preference", "--tags", "饮品偏好", "--entity", "茉莉花茶", "--layer", "L3",
+                           "--supersedes-id", tea_id or "M0"])
+            st = Store(db)
+            old_status = st.db.execute("SELECT status FROM memories WHERE id=?", (int((tea_id or "M0")[1:]),)).fetchone()
+            st.close()
+            check("直写 CLI：supersedes_id 把旧条目标记为已取代",
+                  rc == 0 and isinstance(res, dict) and res.get("superseded") == tea_id
+                  and old_status is not None and old_status[0] == "superseded",
+                  json.dumps(res, ensure_ascii=False))
+
+            rc, out = cli(["--direct", "--db", db, "recall", "--query", "茉莉花茶和乌龙茶，我现在喝哪个？"])
+            check("直写 CLI：recall 纯本地查回当前内容",
+                  rc == 0 and isinstance(out, str) and "茉莉花茶" in out and "乌龙茶" not in out, str(out))
+
+            rc, _ = cli(["--direct", "--db", db, "export-md", "--out", md_path])
+            md = Path(md_path).read_text(encoding="utf-8") if os.path.exists(md_path) else ""
+            check("直写 CLI：export-md 纯本地导出", rc == 0 and "茉莉花茶" in md and "看展" in md, md[:200])
+            edited = md + "\n### 新增\n- 层级：L3\n- 类型：status\n- 标签：所在城市\n- 实体：杭州\n\n截至 2026-12-25（UTC+8），用户住在杭州。\n"
+            edited += "\n### 新增\n- 层级：L3\n\n用户的电话是 13800138000。\n"
+            Path(md_path).write_text(edited, encoding="utf-8")
+            rc, res = cli(["--direct", "--db", db, "import-md", "--in", md_path])
+            st = Store(db)
+            rows = st.all_rows()
+            st.close()
+            check("直写 CLI：import-md 纯本地新增，并拦截敏感新条目",
+                  rc == 0 and isinstance(res, dict) and len(res.get("added", [])) == 1
+                  and len(res.get("rejected_sensitive", [])) == 1
+                  and any("杭州" in r["text"] for r in rows) and not any("13800138000" in r["text"] for r in rows),
+                  json.dumps(res, ensure_ascii=False))
+
+            rc, res = cli(["--direct", "--db", db, "consolidate"])
+            check("直写 CLI：consolidate 纯本地整理", rc == 0 and isinstance(res, dict) and res.get("mode") == "direct",
+                  json.dumps(res, ensure_ascii=False))
+            rc, res = cli(["--direct", "--db", db, "stats"])
+            check("直写 CLI：stats 正常", rc == 0 and isinstance(res, dict) and res.get("memories", 0) >= 3,
+                  json.dumps(res, ensure_ascii=False))
+
+            os.environ["CONSTELLATION_DIRECT"] = "1"
+            rc, res = cli(["--db", db, "remember", "--content", "用户喜欢在晚上散步。", "--layer", "L3"])
+            os.environ.pop("CONSTELLATION_DIRECT", None)
+            check("直写 CLI：环境变量 CONSTELLATION_DIRECT=1 等同 --direct",
+                  rc == 0 and isinstance(res, dict) and res.get("stored") is True, json.dumps(res, ensure_ascii=False))
+            rc, res = cli(["--db", db, "remember", "--content", "没有直写模式时不应写入。"])
+            check("直写 CLI：未开启直写模式时 remember 拒绝执行", rc == 2, str(rc))
+
+            check("直写模式：全程没有发出外部 HTTP 请求", net.calls == 0, str(net.calls))
+
+        # 环境变量优先级：LLM_* 优先，其次 DEEPSEEK_*，最后参考默认值
+        for k in ("LLM_API_KEY", "DEEPSEEK_API_KEY", "LLM_BASE_URL", "DEEPSEEK_BASE_URL", "LLM_MODEL", "DEEPSEEK_MODEL"):
+            os.environ.pop(k, None)
+        os.environ["DEEPSEEK_API_KEY"] = "legacy-placeholder"
+        os.environ["DEEPSEEK_BASE_URL"] = "https://legacy.example.invalid/v1"
+        os.environ["DEEPSEEK_MODEL"] = "legacy-model"
+        cfg = resolve_llm_config()
+        check("环境变量：只设置旧的 DEEPSEEK_* 时仍然生效",
+              cfg["api_key"] == "legacy-placeholder" and cfg["base_url"] == "https://legacy.example.invalid/v1"
+              and cfg["model"] == "legacy-model", json.dumps({k: v for k, v in cfg.items() if k != "api_key"}))
+        os.environ["LLM_API_KEY"] = "generic-placeholder"
+        os.environ["LLM_BASE_URL"] = "https://generic.example.invalid/v1/"
+        os.environ["LLM_MODEL"] = "generic-model"
+        cfg = resolve_llm_config()
+        check("环境变量：LLM_* 优先于 DEEPSEEK_*",
+              cfg["api_key"] == "generic-placeholder" and cfg["base_url"] == "https://generic.example.invalid/v1"
+              and cfg["model"] == "generic-model", json.dumps({k: v for k, v in cfg.items() if k != "api_key"}))
+        client = OpenAICompatibleClient()
+        check("环境变量：通用地址不发送 DeepSeek 专用的 thinking 字段", client._send_thinking() is False, client.base_url)
+        for k in ("LLM_API_KEY", "DEEPSEEK_API_KEY", "LLM_BASE_URL", "DEEPSEEK_BASE_URL", "LLM_MODEL", "DEEPSEEK_MODEL"):
+            os.environ.pop(k, None)
+        os.environ["DEEPSEEK_API_KEY"] = "legacy-placeholder"
+        client = OpenAICompatibleClient()
+        check("环境变量：旧 DeepSeek 配置保持原有 thinking 行为",
+              client.base_url == DEFAULT_BASE_URL and client._send_thinking() is True, client.base_url)
+        for k in ("LLM_API_KEY", "DEEPSEEK_API_KEY", "LLM_BASE_URL", "DEEPSEEK_BASE_URL", "LLM_MODEL", "DEEPSEEK_MODEL"):
+            os.environ.pop(k, None)
+        cfg = resolve_llm_config()
+        check("环境变量：都未设置时使用参考默认地址和模型",
+              cfg["base_url"] == DEFAULT_BASE_URL and cfg["model"] == DEFAULT_MODEL and cfg["api_key"] == "",
+              json.dumps({k: v for k, v in cfg.items() if k != "api_key"}))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def run_demo(db_path: str, mock: bool) -> int:
-    llm = MockLLM() if mock else DeepSeekClient()
+    llm = MockLLM() if mock else OpenAICompatibleClient()
     cs = Constellation(db_path, llm, async_write=True)
     for t in ["我叫阿星。", "我喜欢喝乌龙茶。", "记住，3月2日是我妈妈的生日。", "我现在改喝绿茶了。"]:
         cs.chat("demo", t)
@@ -1377,7 +1752,7 @@ def run_demo(db_path: str, mock: bool) -> int:
 
 
 def run_chat(db_path: str, mock: bool) -> int:
-    llm = MockLLM() if mock else DeepSeekClient()
+    llm = MockLLM() if mock else OpenAICompatibleClient()
     cs = Constellation(db_path, llm, async_write=True)
     print("输入内容开始聊天，输入 /quit 退出，/mem 查看记忆，/consolidate 整理。")
     try:
@@ -1408,8 +1783,21 @@ def run_chat(db_path: str, mock: bool) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="星座计划完整版参考原型")
-    ap.add_argument("command", choices=["selftest", "demo", "chat", "stats", "consolidate", "list", "export-md", "import-md"])
+    ap.add_argument("command", choices=["selftest", "demo", "chat", "stats", "consolidate", "list",
+                                         "export-md", "import-md", "remember", "recall"])
     ap.add_argument("--mock", action="store_true", help="使用离线规则模型，不联网")
+    ap.add_argument("--direct", action="store_true", default=env_flag("CONSTELLATION_DIRECT"),
+                    help="直写模式：不调用外部模型 API，由调用方直接写入已提炼好的记忆；也可用 CONSTELLATION_DIRECT=1")
+    ap.add_argument("--content", help="remember 的记忆正文")
+    ap.add_argument("--text", help="remember 的记忆正文（与 --content 相同）")
+    ap.add_argument("--layer", help="remember 的层级 L0–L5，直写模式默认 L2")
+    ap.add_argument("--kind", help="remember 的记忆类型")
+    ap.add_argument("--tags", help="remember 的标签，第一个作为属性名 slot，其余作为实体")
+    ap.add_argument("--entity", help="remember 的实体，多个用顿号或逗号分隔")
+    ap.add_argument("--importance", type=int, help="remember 的重要度 1–3")
+    ap.add_argument("--protected", action="store_true", help="remember 时标记为受保护")
+    ap.add_argument("--supersedes-id", dest="supersedes_id", help="remember 时被这条取代的旧条目编号")
+    ap.add_argument("--query", help="recall 的查询")
     ap.add_argument("--db", default=os.environ.get("CONSTELLATION_DB", "constellation.sqlite3"))
     ap.add_argument("--out", help="export-md 的输出文件；省略则打印到标准输出")
     ap.add_argument("--in", dest="in_path", help="import-md 的输入文件")
@@ -1426,12 +1814,41 @@ def main(argv=None) -> int:
         else:
             sys.stdout.write(md)
         return 0
+    if a.command == "remember":
+        if not a.direct:
+            print("remember 只在 --direct 直写模式下可用（或设置 CONSTELLATION_DIRECT=1）", file=sys.stderr)
+            return 2
+        st = Store(a.db)
+        try:
+            res = direct_remember(st, content=a.content, text=a.text, layer=a.layer, kind=a.kind, tags=a.tags,
+                                  entity=a.entity, importance=a.importance, protected=a.protected or None,
+                                  supersedes_id=a.supersedes_id)
+        finally:
+            st.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("stored") else 1
+    if a.command == "recall":
+        if not a.query:
+            print("recall 需要 --query <问题>", file=sys.stderr)
+            return 2
+        cs = Constellation(a.db, DirectLLM() if a.direct else (MockLLM() if a.mock else OpenAICompatibleClient()),
+                           async_write=False)
+        try:
+            if a.direct:
+                block = recall_with_supplement(cs, "cli", a.query)
+            else:
+                block, ids = cs.build_memory_block("cli", a.query)
+        finally:
+            cs.close()
+        print(block)
+        return 0
     if a.command == "import-md":
         if not a.in_path:
             print("import-md 需要 --in <path>", file=sys.stderr)
             return 2
         text = Path(a.in_path).read_text(encoding="utf-8")
-        cs = Constellation(a.db, MockLLM() if a.mock else DeepSeekClient(), async_write=False)
+        llm = DirectLLM() if a.direct else (MockLLM() if a.mock else OpenAICompatibleClient())
+        cs = Constellation(a.db, llm, async_write=False)
         try:
             report = import_markdown(cs, text, prune=a.prune)
         finally:
@@ -1445,10 +1862,18 @@ def main(argv=None) -> int:
         db = a.db if a.db != "constellation.sqlite3" else os.path.join(tempfile.mkdtemp(), "demo.sqlite3")
         return run_demo(db, a.mock)
     if a.command == "chat":
+        if a.direct:
+            print("直写模式不生成对话回复；请用 remember / recall / list / stats 等命令", file=sys.stderr)
+            return 2
         return run_chat(a.db, a.mock)
 
     if a.command == "consolidate":
-        cs = Constellation(a.db, MockLLM() if a.mock else DeepSeekClient(), async_write=False)
+        if a.direct:
+            st = Store(a.db)
+            print(json.dumps(direct_consolidate(st), ensure_ascii=False))
+            st.close()
+            return 0
+        cs = Constellation(a.db, MockLLM() if a.mock else OpenAICompatibleClient(), async_write=False)
         print(json.dumps(cs.consolidate(), ensure_ascii=False))
         cs.close()
         return 0
