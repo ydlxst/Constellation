@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="Constellation Project" width="160" />
+</p>
+
 # 星座计划（Constellation Project）
 
 > **Beta / 测试版（v0.2.1-beta）**
