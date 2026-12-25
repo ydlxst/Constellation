@@ -16,6 +16,10 @@ venv/
 *.sqlite3
 *.sqlite3-journal
 
+# Exported memory copies (may contain personal memories)
+memories.md
+*-memories.md
+
 # Logs and temporary files
 *.log
 *.tmp

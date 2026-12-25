@@ -2,13 +2,15 @@
 
 版本：v2 草案，2026-12-25（UTC+8）
 
-> **Beta / 测试版（v0.1.0-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
+> **Beta / 测试版（v0.2.0-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
 
 > ### 🧭 【适用对象：普通 AI / 纯 API（无外挂记忆框架、不能自己整理记忆）】
 >
 > 本文是**版本 B｜完整版**，给没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API 使用，需要配合 [`full-edition-prototype/`](full-edition-prototype/) 的外部脚本运行。
 >
-> ❌ 若你用的是**自带持久记忆的常驻型 Agent**，请改用 [`constellation-rules-edition.md`](constellation-rules-edition.md)，不需要本文和原型脚本。版本选择见 [README 的「先选版本，别下错」](README.md#choose-edition)。
+> **中间态也用完整版**：自己搭建、带工具或插件能力，但没有自带原生托管记忆的 Agent（能外挂存储或接 MCP 的，例如各类 Agent 框架、桌面 MCP 客户端），统一归到完整版，也可以直接挂载 [`full-edition-prototype/mcp_server.py`](full-edition-prototype/mcp_server.py)。
+>
+> ❌ 若你用的是**自带持久记忆、但改不了底层记忆存储的封闭常驻型 Agent**，请改用 [`constellation-rules-edition.md`](constellation-rules-edition.md)，不需要本文和原型脚本。版本选择见 [README 的「先选版本，别下错」](README.md#choose-edition)。
 
 适用对象：没有接入记忆框架（如 AstrBot）、没有文件或记忆工具、不能自己整理记忆的普通 / 无状态大模型。模型本身每轮只看到我们发给它的消息，记忆的抽取、判断、存储、检索、整理全部由模型外面的管线完成。
 参考模型：**DeepSeek-V4.1-Flash**（API 模型名 `deepseek-flash`）。
@@ -238,7 +240,77 @@
 未实现或仅部分实现：
 
 - 向量检索（设计为可选）。
-- Markdown 导出。
 - 冲突条目的用户确认流程。
 - 地址类敏感信息识别。
 - 真实 DeepSeek API 调用：客户端已写好，但本次没有可用的 `DEEPSEEK_API_KEY`，未做联网验证。离线自测使用规则模拟模型，验证的是管线流程，不代表真实模型的抽取质量。
+
+v0.2.0-beta 已补上 Markdown 导出和导入（见第 9 节），并新增 MCP Server（见第 10 节）。
+
+---
+
+## 9. 可读 Markdown 导入导出（v0.2.0-beta）
+
+记忆库是 SQLite，不方便直接阅读和修改。`export-md` 把当前有效记忆导出成按层排列的 Markdown，用户可以直接改；`import-md` 把改过的文件同步回记忆库。
+
+```bash
+cd full-edition-prototype
+python3 constellation.py export-md --out memories.md
+# 手动编辑 memories.md
+python3 constellation.py --mock import-md --in memories.md
+python3 constellation.py --mock import-md --in memories.md --prune
+```
+
+导出格式：按 L0–L5 分层，每条一个块，标题是条目编号（如 `### M3`），下面列出层级、类型、标签、实体、重要度、受保护和更新时间，然后是正文。原型没有单独的置信度字段，用重要度（1–3）表示。L0 是人设底本文件，记忆库里通常为空。层级默认按类型推断：身份和边界为 L1，情感锚点为 L2，偏好、现状、人物和其他事项为 L3，进行中事项为 L4；在 Markdown 里改过的层级会被记住。
+
+编辑规则：
+
+- 修改：直接改正文，或改层级、类型、标签、实体、重要度。不要改标题里的编号。
+- 新增：复制一个条目块，把标题改成 `### 新增`。
+- 删除：删掉整个条目块。只有导入时加 `--prune` 才会同步删除；不加时，文件里缺少的条目保持不变。
+- `--prune` 删除普通条目时将其归档，不再参与检索；删除受保护的情感锚点时，视为用户明确要求删除，会抹掉正文。
+
+导入时的校验：
+
+- 复用写入时的敏感信息过滤。新增或修改后的内容含邮箱、电话、卡号、密码、验证码时，该条被拒绝，原内容保留。
+- 新增条目复用冲突 / 取代判定：重复内容跳过，同一属性的新说法会取代旧条，无法判断的记为冲突待确认。
+- 修改后的正文若与另一条有效记忆完全相同，拒绝这次修改。修改后与同一属性的其他有效条目并存时，在审计里记为待确认。
+- 文件格式有错误（层级、类型、重要度无效，编号重复，正文为空）时，整次导入不做任何修改。
+- 编号指向已取代、已归档或不存在的条目时，该条不修改并在结果中说明。
+
+导入命令会输出一份 JSON 结果，列出更新、未变、新增、重复跳过、敏感拦截、拒绝、删除和冲突。新增条目的冲突判定会调用模型；离线使用时加 `--mock`。
+
+## 10. MCP Server（v0.2.0-beta）
+
+`full-edition-prototype/mcp_server.py` 是一个只用 Python 标准库实现的 stdio MCP Server，消息为每行一条的 JSON-RPC 2.0。它复用 `constellation.py` 的存储和逻辑，适合支持 MCP 的客户端，尤其是选型表里的中间态 Agent。
+
+支持的协议方法：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`。
+
+| 工具 | 作用 |
+| --- | --- |
+| `constellation_remember` | 写入一条记忆，做敏感信息过滤和重复 / 取代 / 冲突判定 |
+| `constellation_recall` | 按问题返回核心块和相关记忆 |
+| `constellation_export_markdown` | 导出分层 Markdown，可写入指定文件 |
+| `constellation_import_markdown` | 导入编辑后的 Markdown，可选 `prune` |
+| `constellation_maintain` | 执行一次离线整理，不归档受保护锚点 |
+| `constellation_stats` | 返回条目状态、受保护条目和连线数量 |
+
+```bash
+python3 full-edition-prototype/mcp_server.py --mock --db constellation.sqlite3   # 离线模式
+python3 full-edition-prototype/mcp_server.py --db constellation.sqlite3          # 真实 API 模式，需要 DEEPSEEK_API_KEY
+python3 full-edition-prototype/mcp_server.py --selftest                          # 离线协议自测
+```
+
+通用 MCP 客户端配置示例（路径相对于仓库根目录，按客户端实际情况调整）：
+
+```json
+{
+  "mcpServers": {
+    "constellation": {
+      "command": "python3",
+      "args": ["full-edition-prototype/mcp_server.py", "--mock", "--db", "constellation.sqlite3"]
+    }
+  }
+}
+```
+
+记忆库路径也可以用环境变量 `CONSTELLATION_DB` 指定；离线模式也可以用 `CONSTELLATION_MOCK=1` 打开。MCP Server 尚未在具体客户端里实测，离线协议自测覆盖了 `initialize` → `tools/list` → `tools/call` 全链路。

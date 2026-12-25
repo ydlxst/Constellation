@@ -16,6 +16,8 @@
   python3 constellation.py --mock demo             # 离线演示一轮完整流程
   DEEPSEEK_API_KEY=... python3 constellation.py chat  # 真实调用 DeepSeek 的交互式聊天
   python3 constellation.py stats | consolidate | list
+  python3 constellation.py export-md --out memories.md   # 导出有效记忆为可编辑 Markdown
+  python3 constellation.py import-md --in memories.md [--prune]  # 把编辑后的 Markdown 同步回记忆库
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 USER_TZ = timezone(timedelta(hours=8))  # 用户时区 UTC+8
 
@@ -145,6 +148,10 @@ class Store:
         self.db.row_factory = sqlite3.Row
         with self.lock:
             self.db.executescript(SCHEMA)
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(memories)").fetchall()}
+            if "layer" not in cols:
+                # v0.2.0-beta：Markdown 导入可手动指定层级；为空时按类型推断
+                self.db.execute("ALTER TABLE memories ADD COLUMN layer TEXT")
             self.db.commit()
 
     def close(self):
@@ -801,6 +808,329 @@ class Constellation:
                 "edges": self.store.count_edges()}
 
 
+# ---------------------------------------------------------------------------
+# v0.2.0-beta：可读 Markdown 导入 / 导出
+# ---------------------------------------------------------------------------
+
+VERSION = "0.2.0-beta"
+
+# 完整版的记忆类型与 Rules 版分层的对应。L0 是人设底本文件，不存在记忆库里。
+LAYER_TITLES = [
+    ("L0", "人设底本（保存在文件里，不在记忆库中）"),
+    ("L1", "核心：身份与长期边界"),
+    ("L2", "情感锚点"),
+    ("L3", "用户事实、人物与其他事项"),
+    ("L4", "进行中的事项"),
+    ("L5", "外置场景细则"),
+]
+KIND_LAYER = {
+    "identity": "L1",
+    "boundary": "L1",
+    "anchor": "L2",
+    "preference": "L3",
+    "status": "L3",
+    "person": "L3",
+    "event": "L3",
+    "workstream": "L4",
+}
+LAYER_DEFAULT_KIND = {"L1": "event", "L2": "anchor", "L3": "event", "L4": "workstream", "L5": "event"}
+LAYERS = tuple(k for k, _ in LAYER_TITLES)
+
+_MD_HEAD = re.compile(r"^###\s+(M\d+|新增)\s*$")
+_MD_META = re.compile(r"^-\s*(层级|类型|标签|实体|重要度|受保护|更新时间)\s*[:：]\s*(.*?)\s*$")
+
+
+def layer_of(row) -> str:
+    keys = row.keys() if hasattr(row, "keys") else row
+    override = row["layer"] if "layer" in keys else None
+    if override in LAYERS:
+        return override
+    return KIND_LAYER.get(row["kind"], "L3")
+
+
+def _split_list(value: str) -> list:
+    value = (value or "").strip()
+    if not value or value in ("（无）", "(无)", "-", "无"):
+        return []
+    return [v.strip() for v in re.split(r"[、,，]", value) if v.strip()]
+
+
+def export_markdown(store: "Store") -> str:
+    """把当前有效记忆按 L0–L5 分层导出为可编辑的 Markdown。"""
+    rows = list(store.active())
+    by_layer: dict = {k: [] for k in LAYERS}
+    for r in rows:
+        by_layer[layer_of(r)].append(r)
+    out = [
+        "# 星座计划记忆导出（%s）" % VERSION,
+        "",
+        "- 导出时间：%s" % now_iso(),
+        "- 有效条目：%d" % len(rows),
+        "",
+        "<!-- 编辑说明：",
+        "  1. 修改条目：直接改正文，或改「层级」「类型」「标签」「实体」「重要度」。不要改标题里的条目编号。",
+        "  2. 新增条目：复制一个条目块，把标题改成「### 新增」，删掉「更新时间」一行，再写正文。",
+        "  3. 删除条目：删掉整个条目块（从「### M编号」到下一条之前）。只有导入时加 --prune 才会同步删除。",
+        "  4. 「更新时间」只供阅读，导入时忽略。含邮箱、电话、卡号、密码、验证码的条目会被拒绝写入。",
+        "-->",
+        "",
+    ]
+    for layer, title in LAYER_TITLES:
+        out.append("## %s %s" % (layer, title))
+        out.append("")
+        items = by_layer[layer]
+        if not items:
+            out.append("（暂无）")
+            out.append("")
+            continue
+        for r in items:
+            ents = json.loads(r["entities"] or "[]")
+            out.append("### M%d" % r["id"])
+            out.append("- 层级：%s" % layer)
+            out.append("- 类型：%s" % r["kind"])
+            out.append("- 标签：%s" % (r["slot"] or "（无）"))
+            out.append("- 实体：%s" % ("、".join(str(e) for e in ents) if ents else "（无）"))
+            out.append("- 重要度：%d" % int(r["importance"]))
+            out.append("- 受保护：%s" % ("是" if r["protected"] else "否"))
+            out.append("- 更新时间：%s" % r["updated_at"])
+            out.append("")
+            out.append(r["text"].strip())
+            out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def parse_markdown(text: str) -> tuple:
+    """解析导出格式的 Markdown，返回 (条目列表, 错误列表)。"""
+    entries: list = []
+    errors: list = []
+    cur = None
+    in_comment = False
+
+    def close(block):
+        if block is None:
+            return
+        body = "\n".join(block["body"]).strip()
+        body = re.sub(r"\n{3,}", "\n\n", body)
+        meta = block["meta"]
+        label = block["label"]
+        if not body or body == "（暂无）":
+            errors.append("%s：正文为空" % label)
+            return
+        layer = meta.get("层级", "").upper() or None
+        if layer and layer not in LAYERS:
+            errors.append("%s：层级「%s」无效，应为 L0–L5" % (label, layer))
+            return
+        kind = meta.get("类型", "").strip() or None
+        if kind and kind not in KINDS:
+            errors.append("%s：类型「%s」无效" % (label, kind))
+            return
+        imp = meta.get("重要度", "").strip()
+        if imp and not re.fullmatch(r"[1-3]", imp):
+            errors.append("%s：重要度「%s」无效，应为 1–3" % (label, imp))
+            return
+        prot = meta.get("受保护", "").strip()
+        entries.append({
+            "label": label,
+            "id": None if label == "新增" else int(label[1:]),
+            "layer": layer,
+            "kind": kind,
+            "slot": _slot_value(meta.get("标签")) if "标签" in meta else None,
+            "entities": _split_list(meta.get("实体", "")) if "实体" in meta else None,
+            "importance": int(imp) if imp else None,
+            "protected": (prot in ("是", "true", "True", "1")) if prot else None,
+            "text": body,
+        })
+
+    def _slot_value(v):
+        v = (v or "").strip()
+        return "" if v in ("（无）", "(无)", "-", "无") else v
+
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        if line.lstrip().startswith("<!--"):
+            if "-->" not in line:
+                in_comment = True
+            continue
+        m = _MD_HEAD.match(line.strip())
+        if m:
+            close(cur)
+            cur = {"label": m.group(1), "meta": {}, "body": [], "meta_done": False}
+            continue
+        if line.startswith("#"):
+            close(cur)
+            cur = None
+            continue
+        if cur is None:
+            continue
+        mm = _MD_META.match(line.strip())
+        if mm and not cur["meta_done"] and not any(b.strip() for b in cur["body"]):
+            cur["meta"][mm.group(1)] = mm.group(2)
+            continue
+        if not line.strip() and not any(b.strip() for b in cur["body"]):
+            if cur["meta"]:
+                cur["meta_done"] = True
+            continue
+        cur["body"].append(line)
+    close(cur)
+
+    seen: dict = {}
+    for e in entries:
+        if e["id"] is not None:
+            if e["id"] in seen:
+                errors.append("M%d：条目编号重复出现" % e["id"])
+            seen[e["id"]] = True
+    return entries, errors
+
+
+def import_markdown(cs: "Constellation", text: str, prune: bool = False) -> dict:
+    """把编辑后的 Markdown 同步回 SQLite。
+
+    - 已有编号：正文、层级、类型、标签、实体、重要度有变化就更新。
+    - 「### 新增」：走与对话写入相同的敏感信息过滤和冲突 / 取代判定。
+    - prune=True：文件里没有出现的有效条目视为用户删除。普通条目归档；受保护条目按用户明确删除做遗忘处理。
+    解析有错误时不做任何修改。
+    """
+    store = cs.store
+    entries, errors = parse_markdown(text)
+    report = {"updated": [], "unchanged": [], "added": [], "duplicate_skipped": [],
+              "rejected_sensitive": [], "rejected": list(errors), "pruned": [], "conflicts": [],
+              "prune": bool(prune), "applied": False}
+    if errors:
+        return report
+    report["applied"] = True
+
+    active = {r["id"]: r for r in store.active()}
+    present = set()
+    for e in entries:
+        label = e["label"]
+        if e["id"] is not None:
+            row = active.get(e["id"])
+            if row is None:
+                report["rejected"].append("%s：不是当前有效条目（可能已取代、归档、遗忘或不存在），未修改" % label)
+                continue
+            present.add(e["id"])
+            if contains_sensitive(e["text"]) or contains_sensitive(" ".join(e["entities"] or [])) \
+                    or contains_sensitive(e["slot"] or ""):
+                store.audit("reject_sensitive", e["id"], "Markdown 导入含敏感信息，未修改")
+                store.db.commit()
+                report["rejected_sensitive"].append(label)
+                continue
+            changes: dict = {}
+            if e["text"] != row["text"].strip():
+                changes["text"] = e["text"]
+            new_layer = e["layer"]
+            kind = e["kind"] or row["kind"]
+            if new_layer and new_layer != layer_of(row):
+                changes["layer"] = new_layer
+                if not e["kind"] or e["kind"] == row["kind"]:
+                    if KIND_LAYER.get(row["kind"]) != new_layer:
+                        kind = LAYER_DEFAULT_KIND.get(new_layer, row["kind"])
+            if kind != row["kind"]:
+                changes["kind"] = kind
+            if e["slot"] is not None and e["slot"] != (row["slot"] or ""):
+                changes["slot"] = e["slot"]
+            if e["entities"] is not None and e["entities"] != json.loads(row["entities"] or "[]"):
+                changes["entities"] = json.dumps(e["entities"], ensure_ascii=False)
+            if e["importance"] is not None and e["importance"] != int(row["importance"]):
+                changes["importance"] = e["importance"]
+            protected = int(row["protected"])
+            if e["protected"] is not None:
+                protected = 1 if e["protected"] else 0
+            if kind == "anchor" or (new_layer or layer_of(row)) == "L2":
+                protected = 1
+            if protected != int(row["protected"]):
+                changes["protected"] = protected
+            if not changes:
+                report["unchanged"].append(label)
+                continue
+            if "text" in changes:
+                dup = [r for r in store.active() if r["id"] != e["id"] and r["text"].strip() == e["text"]]
+                if dup:
+                    report["rejected"].append("%s：修改后的正文与 M%d 重复，未修改" % (label, dup[0]["id"]))
+                    continue
+            sets = ", ".join("%s=?" % k for k in changes)
+            with store.lock:
+                store.db.execute("UPDATE memories SET %s, updated_at=? WHERE id=?" % sets,
+                                 list(changes.values()) + [now_iso(), e["id"]])
+                if "entities" in changes:
+                    store.db.execute("DELETE FROM edges WHERE memory_id=?", (e["id"],))
+                    fresh = store.db.execute("SELECT * FROM memories WHERE id=?", (e["id"],)).fetchone()
+                    store._link_entities(e["id"], {"subject": fresh["subject"],
+                                                   "entities": json.loads(fresh["entities"] or "[]")})
+                store.audit("import_update", e["id"], "Markdown 导入修改：" + "、".join(sorted(changes)))
+                store.db.commit()
+            if "text" in changes or "slot" in changes:
+                fresh = store.db.execute("SELECT * FROM memories WHERE id=?", (e["id"],)).fetchone()
+                for other in store.same_slot(fresh["subject"], fresh["slot"]):
+                    if other["id"] != e["id"]:
+                        with store.lock:
+                            store.audit("conflict", other["id"], "与 M%d 冲突，待用户确认（Markdown 导入）" % e["id"])
+                            store.db.commit()
+                        report["conflicts"].append("M%d ↔ M%d" % (other["id"], e["id"]))
+            report["updated"].append(label)
+        else:
+            if contains_sensitive(e["text"]) or contains_sensitive(" ".join(e["entities"] or [])) \
+                    or contains_sensitive(e["slot"] or ""):
+                store.audit("reject_sensitive", None, "Markdown 导入的新条目含敏感信息，未写入")
+                store.db.commit()
+                report["rejected_sensitive"].append(label)
+                continue
+            layer = e["layer"]
+            kind = e["kind"] or (LAYER_DEFAULT_KIND.get(layer, "event") if layer else "event")
+            if layer == "L2":
+                kind = "anchor"
+            m = {"kind": kind, "subject": "用户", "slot": e["slot"] or "", "text": e["text"],
+                 "entities": e["entities"] or [], "importance": e["importance"] or 2,
+                 "protected": bool(e["protected"]) or kind == "anchor",
+                 "source_note": "Markdown 导入"}
+            before_conflicts = _conflict_count(store)
+            ids = cs._admit(m, None)
+            if not ids:
+                report["duplicate_skipped"].append(e["text"][:40])
+                continue
+            new_id = ids[0]
+            present.add(new_id)
+            if layer and layer != KIND_LAYER.get(kind, "L3"):
+                with store.lock:
+                    store.db.execute("UPDATE memories SET layer=? WHERE id=?", (layer, new_id))
+                    store.db.commit()
+            with store.lock:
+                store.db.execute("UPDATE memories SET source_note='Markdown 导入' WHERE id=?", (new_id,))
+                store.db.commit()
+            if _conflict_count(store) > before_conflicts:
+                report["conflicts"].append("M%d" % new_id)
+            report["added"].append("M%d" % new_id)
+
+    if prune:
+        for mid, row in active.items():
+            if mid in present:
+                continue
+            if row["protected"]:
+                cs_forget_one(store, mid)
+            else:
+                store.archive(mid, "Markdown 导入时用户删除了该条目")
+            report["pruned"].append("M%d" % mid)
+    store.db.commit()
+    return report
+
+
+def _conflict_count(store: "Store") -> int:
+    with store.lock:
+        return int(store.db.execute("SELECT COUNT(*) FROM audit WHERE action='conflict'").fetchone()[0])
+
+
+def cs_forget_one(store: "Store", mid: int):
+    """用户在 Markdown 里删掉受保护条目：按明确删除处理，抹掉正文。"""
+    store.forget(mid, "Markdown 导入时用户删除了该条目")
+    with store.lock:
+        store.db.execute("UPDATE audit SET detail='[已按用户要求删除]' WHERE memory_id=? AND action != 'forget'", (mid,))
+        store.db.commit()
+
+
 def run_selftest() -> int:
     tmp = tempfile.mkdtemp(prefix="constellation-selftest-")
     db = os.path.join(tmp, "memory.sqlite3")
@@ -889,6 +1219,7 @@ def run_selftest() -> int:
     check("遗忘：之后检索不到被遗忘内容", "绿茶" not in res2["memory_block"], res2["memory_block"])
 
     cs.close()
+    run_markdown_selftest(check, tmp)
     st = Store(db)
     persisted = [r for r in st.all_rows() if r["status"] == "active"]
     check("持久化：重开数据库后记忆仍在", any("阿星" in r["text"] for r in persisted), texts(persisted))
@@ -904,6 +1235,127 @@ def run_selftest() -> int:
     print("自测结果：%d/%d 通过；mock 模型调用 %d 次；回复路径平均 %.1f ms（mock，不含网络）" % (
         passed, len(checks), llm.usage["calls"], 1000 * sum(reply_times) / max(1, len(reply_times))))
     return 0 if passed == len(checks) else 1
+
+
+def run_markdown_selftest(check, tmp: str) -> None:
+    """export-md / import-md 的离线用例：导出、修改、改层级、新增、重复、敏感拦截、prune 删除。"""
+    db = os.path.join(tmp, "markdown.sqlite3")
+    cs = Constellation(db, MockLLM(), async_write=False)
+    for t in ["你好，我叫阿星。", "我喜欢喝乌龙茶。", "记住，3月2日是我妈妈的生日。", "我现在住在杭州。"]:
+        cs.chat("md", t)
+    md_path = os.path.join(tmp, "memories.md")
+    md = export_markdown(cs.store)
+    Path(md_path).write_text(md, encoding="utf-8")
+
+    active = {r["id"]: r for r in cs.store.active()}
+    ids_in_md = set(int(x) for x in re.findall(r"^### M(\d+)$", md, re.M))
+    check("Markdown 导出：有效条目全部带编号导出", ids_in_md == set(active) and len(active) >= 4,
+          "%s vs %s" % (sorted(ids_in_md), sorted(active)))
+    check("Markdown 导出：按 L0–L5 分层，并含层级、重要度、更新时间、标签",
+          all(("## %s " % k) in md for k in LAYERS)
+          and all(f in md for f in ("- 层级：", "- 重要度：", "- 更新时间：", "- 标签："))
+          and "## L2 情感锚点" in md and md.index("## L2 情感锚点") < md.index("生日"),
+          md[:400])
+    anchor = [r for r in active.values() if r["kind"] == "anchor"][0]
+    tea = [r for r in active.values() if r["slot"] == "饮品偏好"][0]
+    name = [r for r in active.values() if r["slot"] == "称呼"][0]
+    city = [r for r in active.values() if r["slot"] == "所在城市"][0]
+
+    # 未修改直接导回：不应有任何变化
+    rep0 = import_markdown(cs, md)
+    check("Markdown 导入：原样导回不产生修改",
+          rep0["applied"] and not rep0["updated"] and not rep0["added"] and not rep0["pruned"]
+          and len(rep0["unchanged"]) == len(active), json.dumps(rep0, ensure_ascii=False))
+
+    # 修改正文 + 修改层级（称呼移到 L5）
+    edited = md.replace(tea["text"].strip(), "用户于 2026-12-25（UTC+8）说自己喜欢喝茉莉花茶。")
+    edited = re.sub(r"(### M%d\n- 层级：)L1" % name["id"], r"\g<1>L5", edited)
+    # 新增一条普通记忆、一条敏感记忆
+    edited += "\n### 新增\n- 层级：L4\n- 类型：workstream\n- 标签：项目:星图\n- 实体：星图\n- 重要度：2\n- 受保护：否\n\n用户计划开始项目「星图」。\n"
+    edited += "\n### 新增\n- 层级：L3\n- 类型：event\n- 标签：联系方式\n\n用户的邮箱是 xing@example.com。\n"
+    rep1 = import_markdown(cs, edited)
+    rows = {r["id"]: r for r in cs.store.all_rows()}
+    check("Markdown 导入：修改已有条目正文",
+          "茉莉花茶" in rows[tea["id"]]["text"] and "M%d" % tea["id"] in rep1["updated"],
+          json.dumps(rep1, ensure_ascii=False) + " / " + rows[tea["id"]]["text"])
+    check("Markdown 导入：修改层级后导出仍在新层级",
+          layer_of(rows[name["id"]]) == "L5" and "M%d" % name["id"] in rep1["updated"],
+          json.dumps(rep1, ensure_ascii=False))
+    md2 = export_markdown(cs.store)
+    l5_part = md2.split("## L5 ")[1] if "## L5 " in md2 else ""
+    check("Markdown 导出：改过层级的条目出现在 L5 下", ("### M%d" % name["id"]) in l5_part, l5_part[:300])
+    added = [r for r in cs.store.active() if "星图" in r["text"]]
+    check("Markdown 导入：新增条目写入并归入 L4",
+          len(added) == 1 and layer_of(added[0]) == "L4" and added[0]["kind"] == "workstream",
+          json.dumps(rep1, ensure_ascii=False))
+    check("Markdown 导入：含敏感信息的新条目被拦截",
+          len(rep1["rejected_sensitive"]) == 1
+          and not any("example.com" in r["text"] for r in cs.store.all_rows()),
+          json.dumps(rep1, ensure_ascii=False))
+
+    # 修改成敏感内容：拒绝，原内容保留
+    bad = md2.replace(city["text"].strip(), "用户住在成都，电话 13800138000。")
+    rep_bad = import_markdown(cs, bad)
+    rows = {r["id"]: r for r in cs.store.all_rows()}
+    check("Markdown 导入：把已有条目改成敏感内容会被拦截并保留原文",
+          "M%d" % city["id"] in rep_bad["rejected_sensitive"] and "13800138000" not in rows[city["id"]]["text"],
+          json.dumps(rep_bad, ensure_ascii=False))
+
+    # 新增与已有条目完全相同：按重复跳过
+    dup = md2 + "\n### 新增\n- 层级：L3\n\n" + rows[tea["id"]]["text"].strip() + "\n"
+    rep_dup = import_markdown(cs, dup)
+    check("Markdown 导入：新增重复内容不会写入第二条",
+          len(rep_dup["duplicate_skipped"]) == 1
+          and len([r for r in cs.store.active() if r["text"] == rows[tea["id"]]["text"]]) == 1,
+          json.dumps(rep_dup, ensure_ascii=False))
+
+    # 解析错误：不做任何修改
+    broken = md2.replace("- 重要度：2", "- 重要度：9", 1)
+    before = [(r["id"], r["text"], r["status"]) for r in cs.store.all_rows()]
+    rep_broken = import_markdown(cs, broken, prune=True)
+    after = [(r["id"], r["text"], r["status"]) for r in cs.store.all_rows()]
+    if "- 重要度：9" in broken:
+        check("Markdown 导入：格式错误时不做任何修改",
+              (not rep_broken["applied"]) and rep_broken["rejected"] and before == after,
+              json.dumps(rep_broken, ensure_ascii=False))
+    else:
+        check("Markdown 导入：格式错误时不做任何修改", False, "测试文件里没有可替换的重要度")
+
+    # 删除：不加 prune 不删；加 prune 才同步删除
+    def drop_block(text: str, mid: int) -> str:
+        return re.sub(r"### M%d\n.*?(?=\n### |\n## |\Z)" % mid, "", text, flags=re.S)
+
+    md3 = export_markdown(cs.store)
+    without_city = drop_block(md3, city["id"])
+    check("Markdown 测试准备：已从文件中删掉城市条目", ("### M%d\n" % city["id"]) not in without_city, without_city)
+    rep_noprune = import_markdown(cs, without_city, prune=False)
+    st_city = cs.store.db.execute("SELECT status FROM memories WHERE id=?", (city["id"],)).fetchone()[0]
+    check("Markdown 导入：不加 --prune 时，文件里删掉的条目仍保留",
+          st_city == "active" and not rep_noprune["pruned"], st_city)
+
+    without_both = drop_block(without_city, anchor["id"])
+    rep_prune = import_markdown(cs, without_both, prune=True)
+    st_city = cs.store.db.execute("SELECT status, text FROM memories WHERE id=?", (city["id"],)).fetchone()
+    st_anchor = cs.store.db.execute("SELECT status, text FROM memories WHERE id=?", (anchor["id"],)).fetchone()
+    check("Markdown 导入：--prune 会归档文件里删掉的普通条目",
+          st_city["status"] == "archived" and "M%d" % city["id"] in rep_prune["pruned"],
+          json.dumps(rep_prune, ensure_ascii=False) + " / " + st_city["status"])
+    check("Markdown 导入：--prune 删除受保护条目时按用户明确删除抹掉正文",
+          st_anchor["status"] == "forgotten" and "生日" not in st_anchor["text"]
+          and "M%d" % anchor["id"] in rep_prune["pruned"],
+          json.dumps(rep_prune, ensure_ascii=False) + " / " + st_anchor["status"])
+    check("Markdown 导入：--prune 不影响仍留在文件里的条目",
+          all(cs.store.db.execute("SELECT status FROM memories WHERE id=?", (i,)).fetchone()[0] == "active"
+              for i in (tea["id"], name["id"])),
+          json.dumps(rep_prune, ensure_ascii=False))
+
+    # 命令行入口
+    out_cli = os.path.join(tmp, "cli.md")
+    rc = main(["--db", db, "export-md", "--out", out_cli])
+    check("命令行：export-md --out 写出文件", rc == 0 and Path(out_cli).read_text(encoding="utf-8").startswith("# 星座计划记忆导出"), str(rc))
+    rc = main(["--mock", "--db", db, "import-md", "--in", out_cli])
+    check("命令行：import-md --in 可执行", rc == 0, str(rc))
+    cs.close()
 
 
 def run_demo(db_path: str, mock: bool) -> int:
@@ -956,10 +1408,36 @@ def run_chat(db_path: str, mock: bool) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="星座计划完整版参考原型")
-    ap.add_argument("command", choices=["selftest", "demo", "chat", "stats", "consolidate", "list"])
+    ap.add_argument("command", choices=["selftest", "demo", "chat", "stats", "consolidate", "list", "export-md", "import-md"])
     ap.add_argument("--mock", action="store_true", help="使用离线规则模型，不联网")
     ap.add_argument("--db", default=os.environ.get("CONSTELLATION_DB", "constellation.sqlite3"))
+    ap.add_argument("--out", help="export-md 的输出文件；省略则打印到标准输出")
+    ap.add_argument("--in", dest="in_path", help="import-md 的输入文件")
+    ap.add_argument("--prune", action="store_true", help="import-md 时，把 Markdown 中已删掉的有效条目同步删除")
     a = ap.parse_args(argv)
+
+    if a.command == "export-md":
+        st = Store(a.db)
+        md = export_markdown(st)
+        st.close()
+        if a.out:
+            Path(a.out).write_text(md, encoding="utf-8")
+            print("已导出到 %s" % a.out)
+        else:
+            sys.stdout.write(md)
+        return 0
+    if a.command == "import-md":
+        if not a.in_path:
+            print("import-md 需要 --in <path>", file=sys.stderr)
+            return 2
+        text = Path(a.in_path).read_text(encoding="utf-8")
+        cs = Constellation(a.db, MockLLM() if a.mock else DeepSeekClient(), async_write=False)
+        try:
+            report = import_markdown(cs, text, prune=a.prune)
+        finally:
+            cs.close()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["applied"] else 1
 
     if a.command == "selftest":
         return run_selftest()

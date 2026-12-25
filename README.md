@@ -1,6 +1,6 @@
 # 星座计划（Constellation Project）
 
-> **Beta / 测试版（v0.1.0-beta）**
+> **Beta / 测试版（v0.2.0-beta）**
 >
 > 本项目当前为测试版。方案结构、分层细则和脚本接口仍在迭代，后续版本可能调整文档内容、目录结构和命令行参数。
 > 完整版 Python 原型目前仅通过离线 `--mock` 自测，**尚未实测线上 DeepSeek API**。
@@ -9,12 +9,16 @@
 
 ## ⚠️ 先选版本，别下错
 
-> **3 秒判断法：你的 AI 能不能自己读写长期记忆文件 / 记忆库？能 → 用版本 A 规则版；不能 → 用版本 B 完整版。**
+> **3 秒判断法：**
+>
+> - 你的 AI 是**封闭的常驻助手**：平台自带持久记忆，但它**改不了底层记忆存储**，只能按规则读写平台给它的记忆 → **用版本 A 规则版**。
+> - 你的 AI 是**普通对话模型 / 纯 API**，不能自己整理记忆 → **用版本 B 完整版**。
+> - **中间态**：自己搭建、带工具或插件能力，但**没有自带原生托管记忆**的 Agent（能外挂存储或接 MCP 的，例如各类 Agent 框架、桌面 MCP 客户端）→ **统一归到版本 B 完整版**，也可以直接挂载完整版的 MCP Server。
 
 | | **版本 A｜规则版（Rules Edition）** | **版本 B｜完整版（Full Edition）** |
 | --- | --- | --- |
-| **适用对象** | **仅适用于常驻型 Agent**：本身自带持久记忆系统、能自己整理记忆的常驻 AI 助手 | **适用于普通 AI**：没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API（如 DeepSeek-V4.1-Flash） |
-| **需要下载的文件** | 只需下载 / 复制 [`constellation-rules-edition.md`](constellation-rules-edition.md) | 需要看 [`constellation-full-edition.md`](constellation-full-edition.md)，并配合 [`full-edition-prototype/`](full-edition-prototype/) 的外部脚本运行 |
+| **适用对象** | **仅适用于封闭的常驻型 Agent**：本身自带持久记忆系统、能自己整理记忆，但改不了底层记忆存储的常驻 AI 助手 | **适用于普通 AI 和中间态**：没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API（如 DeepSeek-V4.1-Flash）；以及自己搭建、带工具 / 插件能力但没有原生托管记忆的 Agent（能外挂存储或接 MCP） |
+| **需要下载的文件** | 只需下载 / 复制 [`constellation-rules-edition.md`](constellation-rules-edition.md) | 需要看 [`constellation-full-edition.md`](constellation-full-edition.md)，并配合 [`full-edition-prototype/`](full-edition-prototype/) 的外部脚本运行；支持 MCP 的客户端可直接挂载 `full-edition-prototype/mcp_server.py` |
 | **不需要的文件** | **不需要**下载 `full-edition-prototype/` 的 Python 脚本 | 不需要 `constellation-rules-edition.md`（规则版依赖 AI 自己执行规则，普通 AI 无法落地） |
 | **谁来整理记忆** | 常驻型 Agent 自己按规则读写记忆 | 模型外面的管线替普通 AI 抽取、存储、检索和整理记忆 |
 
@@ -42,7 +46,8 @@
 | --- | --- |
 | `constellation-rules-edition.md` | 方式一：分层、触发条件、整理节奏、实操经验、可复制的规则模板 |
 | `constellation-full-edition.md` | 方式二：架构、DeepSeek V4.1 Flash 核实信息、GitHub 参考表、成本估算、关键机制 |
-| `full-edition-prototype/` | 完整版 Python 参考原型，支持 `--mock` 离线自测 |
+| `full-edition-prototype/` | 完整版 Python 参考原型，支持 `--mock` 离线自测、Markdown 导入导出 |
+| `full-edition-prototype/mcp_server.py` | 完整版的零依赖 MCP Server（stdio），支持 `--selftest` 离线协议自测 |
 | `DISCLAIMER.md` | 免责声明 |
 | `LICENSE` | MIT 许可证 |
 
@@ -100,12 +105,36 @@ cd full-edition-prototype
 python3 constellation.py --mock selftest
 ```
 
-3. 有 DeepSeek API 密钥后，通过环境变量设置 `DEEPSEEK_API_KEY`（不要写进文件），运行 `python3 constellation.py chat` 做真实模型验证。真实调用尚未验证，使用前请自行测试。
+3. 导出 / 导入可读 Markdown：
+
+```bash
+python3 constellation.py export-md --out memories.md
+python3 constellation.py --mock import-md --in memories.md          # 同步修改和新增
+python3 constellation.py --mock import-md --in memories.md --prune  # 另外同步删除文件里删掉的条目
+```
+
+4. 支持 MCP 的客户端可以挂载完整版 MCP Server。通用配置示例（路径相对于仓库根目录，按客户端实际情况调整）：
+
+```json
+{
+  "mcpServers": {
+    "constellation": {
+      "command": "python3",
+      "args": ["full-edition-prototype/mcp_server.py", "--mock", "--db", "constellation.sqlite3"]
+    }
+  }
+}
+```
+
+离线协议自测：`python3 full-edition-prototype/mcp_server.py --selftest`。去掉 `--mock` 即使用真实 API 模式，需要环境变量 `DEEPSEEK_API_KEY`。
+
+5. 有 DeepSeek API 密钥后，通过环境变量设置 `DEEPSEEK_API_KEY`（不要写进文件），运行 `python3 constellation.py chat` 做真实模型验证。真实调用尚未验证，使用前请自行测试。
 
 ## 状态
 
-- 版本：v0.1.0-beta（测试版），文档为草案。
-- 原型离线自测已通过；真实 DeepSeek 调用尚未验证。
+- 版本：v0.2.0-beta（测试版），文档为草案。
+- v0.2.0-beta 新增：选型表的中间态说明、规则版防漂移口令、完整版 Markdown 导入导出、完整版零依赖 MCP Server。
+- 原型与 MCP Server 的离线自测已通过；真实 DeepSeek 调用尚未验证。
 
 ## 署名与反馈
 
