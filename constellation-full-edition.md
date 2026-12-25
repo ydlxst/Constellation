@@ -4,6 +4,12 @@
 
 > **Beta / 测试版（v0.1.0-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
 
+> ### 🧭 【适用对象：普通 AI / 纯 API（无外挂记忆框架、不能自己整理记忆）】
+>
+> 本文是**版本 B｜完整版**，给没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API 使用，需要配合 [`full-edition-prototype/`](full-edition-prototype/) 的外部脚本运行。
+>
+> ❌ 若你用的是**自带持久记忆的常驻型 Agent**，请改用 [`constellation-rules-edition.md`](constellation-rules-edition.md)，不需要本文和原型脚本。版本选择见 [README 的「先选版本，别下错」](README.md#choose-edition)。
+
 适用对象：没有接入记忆框架（如 AstrBot）、没有文件或记忆工具、不能自己整理记忆的普通 / 无状态大模型。模型本身每轮只看到我们发给它的消息，记忆的抽取、判断、存储、检索、整理全部由模型外面的管线完成。
 参考模型：**DeepSeek-V4.1-Flash**（API 模型名 `deepseek-flash`）。
 参考实现：`full-edition-prototype/`。

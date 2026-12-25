@@ -5,6 +5,19 @@
 > 本项目当前为测试版。方案结构、分层细则和脚本接口仍在迭代，后续版本可能调整文档内容、目录结构和命令行参数。
 > 完整版 Python 原型目前仅通过离线 `--mock` 自测，**尚未实测线上 DeepSeek API**。
 
+<a id="choose-edition"></a>
+
+## ⚠️ 先选版本，别下错
+
+> **3 秒判断法：你的 AI 能不能自己读写长期记忆文件 / 记忆库？能 → 用版本 A 规则版；不能 → 用版本 B 完整版。**
+
+| | **版本 A｜规则版（Rules Edition）** | **版本 B｜完整版（Full Edition）** |
+| --- | --- | --- |
+| **适用对象** | **仅适用于常驻型 Agent**：本身自带持久记忆系统、能自己整理记忆的常驻 AI 助手 | **适用于普通 AI**：没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API（如 DeepSeek-V4.1-Flash） |
+| **需要下载的文件** | 只需下载 / 复制 [`constellation-rules-edition.md`](constellation-rules-edition.md) | 需要看 [`constellation-full-edition.md`](constellation-full-edition.md)，并配合 [`full-edition-prototype/`](full-edition-prototype/) 的外部脚本运行 |
+| **不需要的文件** | **不需要**下载 `full-edition-prototype/` 的 Python 脚本 | 不需要 `constellation-rules-edition.md`（规则版依赖 AI 自己执行规则，普通 AI 无法落地） |
+| **谁来整理记忆** | 常驻型 Agent 自己按规则读写记忆 | 模型外面的管线替普通 AI 抽取、存储、检索和整理记忆 |
+
 星座计划是一套 AI 长期记忆管理方案，意思是像星座一样把长期记忆整理、串联起来。
 
 本项目提供两种方式：

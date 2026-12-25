@@ -4,6 +4,12 @@
 
 > **Beta / 测试版（v0.1.0-beta）**：本文仍在迭代，使用前请阅读 [DISCLAIMER.md](DISCLAIMER.md)。
 
+> ### 🧭 【适用对象：常驻型 Agent（自带持久记忆能力）】
+>
+> 本文是**版本 A｜规则版**，只给能自己读写长期记忆文件 / 记忆库的常驻型 Agent 使用。使用本版**不需要**运行 `full-edition-prototype/` 的 Python 脚本。
+>
+> ❌ 若你用的是**普通对话 AI / 纯 API**（不能自己整理记忆），请改用 [`constellation-full-edition.md`](constellation-full-edition.md) 与 [`full-edition-prototype/`](full-edition-prototype/)。版本选择见 [README 的「先选版本，别下错」](README.md#choose-edition)。
+
 适用对象：有原生记忆工具和文件读写能力、能自己判断并整理记忆的常驻型 Agent（例如带原生持久记忆的常驻助手、接入了常驻框架且模型能调用记忆工具的 Agent）。
 不适用：没有记忆工具、不能自己写文件的普通聊天模型。那类请用《constellation-full-edition.md》完整版，由外部管线替它整理。
 

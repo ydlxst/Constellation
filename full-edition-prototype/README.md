@@ -2,6 +2,12 @@
 
 > **Beta / 测试版（v0.1.0-beta）**：原型接口仍在迭代；目前仅通过离线 `--mock` 自测，尚未实测线上 DeepSeek API。使用前请阅读仓库根目录的 [DISCLAIMER.md](../DISCLAIMER.md)。
 
+> ### 🧭 【本原型仅用于「完整版（普通 AI）」】
+>
+> 本脚本是**版本 B｜完整版**的外部记忆管线，只给没有接 AstrBot 等外挂记忆框架、不能自己整理记忆的普通对话模型 / API 使用，配套说明见 [`constellation-full-edition.md`](../constellation-full-edition.md)。
+>
+> ❌ **常驻型 Agent 无需运行本脚本**，直接看根目录的 [`constellation-rules-edition.md`](../constellation-rules-edition.md)。版本选择见 [README 的「先选版本，别下错」](../README.md#choose-edition)。
+
 单文件 Python 实现，只用标准库（`sqlite3` + FTS5 trigram + `urllib`）。
 
 ## 运行
